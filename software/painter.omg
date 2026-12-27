@@ -1,6 +1,6 @@
 // Borrow all working storage once for a paint pass. A clip is just a Surface
 // value, so there is no clip stack to balance when leaving a child layout.
-use {manuscript}/ui.omg;
+use {gui}/ui.omg;
 use {illumination}/draw.omg;
 use {illumination}/path.omg;
 use {scribe}/font.omg;

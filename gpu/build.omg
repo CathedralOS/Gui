@@ -5,7 +5,7 @@ use {omega}/build/dependency.omg;
 machine build(
     builder: @mutable BuildPlan
 ) {
-    builder.product = BuildProduct::Package { name: "manuscript_gpu" };
+    builder.product = BuildProduct::Package { name: "gui_gpu" };
     Build::enable_unsafe::<|unsafe|::ForeignCodeExecution>(builder);
     let allowed: [BoundaryServiceReference; 2] = [
         Build::service::<|unsafe|::ForeignCodeExecution>(builder),

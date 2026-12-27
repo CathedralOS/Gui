@@ -4,8 +4,8 @@ use {illumination}/pen.omg;
 use {scribe}/font.omg;
 use {scribe}/outline.omg;
 use {scribe}/layout.omg;
-use {manuscript_software}/painter.omg as painter;
-use {manuscript}/ui.omg;
+use {gui_software}/painter.omg as painter;
+use {gui}/ui.omg;
 use {omega}/language/core/numeric/numeric_conversion.omg as cv;
 
 public data View [copy] {
@@ -142,7 +142,7 @@ machine compose(p: @mutable |painter|::Painter, title: @[u8], v: @View) -> bool8
         && |draw|::rect(p.pixels,s,28,20,6,24,3,GOLD)
         && |draw|::rect(p.pixels,s,37,23,6,18,3,GOLD)
         && |draw|::rect(p.pixels,s,46,20,6,24,3,GOLD)
-        && |painter|::text(p,s,"Manuscript",67,39,20u64,WHITE)
+        && |painter|::text(p,s,"Gui",67,39,20u64,WHITE)
         && |draw|::rect(p.pixels,s,202,21,1,22,0,0x55575effu32)
         && |painter|::text(p,s,"Type specimen",224,38,16u64,MUTED)
         && border(p,s,v.reset,reset)

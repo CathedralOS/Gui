@@ -1,4 +1,4 @@
-// Manuscript has no operating system, heap, window, or raster dependencies.
+// Gui has no operating system, heap, window, or raster dependencies.
 machine build(builder: @mutable BuildPlan) {
-    builder.product = BuildProduct::Package { name: "manuscript" };
+    builder.product = BuildProduct::Package { name: "gui" };
 }

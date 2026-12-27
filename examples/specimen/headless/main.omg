@@ -13,6 +13,13 @@ reaches |streams|::StandardOutput {
     ok
 }
 
+// Sample the generated sun and guide toggle independently of font choice.
+machine pixel(frame: @[u8], offset: u64, red: u8, green: u8, blue: u8) -> bool8 {
+    offset <= 2396156u64 && offset + 3u64 < frame.length
+        && frame[offset] == red && frame[offset + 1u64] == green
+        && frame[offset + 2u64] == blue && frame[offset + 3u64] == 255u8
+}
+
 // The replay exercises the actual scene and interaction code used by the window.
 machine main() terminates? blocks?
 reaches |streams|::StandardInput + |streams|::StandardOutput + |process|::ProcessExit {
@@ -25,8 +32,11 @@ reaches |streams|::StandardInput + |streams|::StandardOutput + |process|::Proces
             let bytes: @[u8] = @font[..size];
             |scene|::init(@mutable state);
             |scene|::frame(@mutable state, bytes, @mutable pixels[..], |scene|::Event { .. })
+                && pixel(@pixels[..],(367u64 * 960u64 + 442u64) * 4u64, 245,88,50)
                 && send(@pixels[..])
                 && |scene|::exercise(@mutable state, bytes, @mutable pixels[..])
+                && pixel(@pixels[..],(367u64 * 960u64 + 442u64) * 4u64,99,133,255)
+                && pixel(@pixels[..],(504u64 * 960u64 + 887u64) * 4u64,255,190,104)
                 && send(@pixels[..])
         },
         false -> false

@@ -3,7 +3,7 @@ use {omega}/language/core/memory/unsafe.omg;
 use {omega}/language/core/authority/presentation_authority.omg as presentation;
 use {omega}/language/core/numeric/numeric_conversion.omg as cv;
 use {gpu}/gpu.omg;
-use {manuscript}/ui.omg;
+use {gui}/ui.omg;
 
 // Sixteen words per instance fit 64 controls into the inline constant limit.
 public data Painter {

@@ -1,6 +1,6 @@
 // Application policy lives here. The library has no knowledge of the
 // appearance, keyboard shortcuts or values of these controls.
-use {manuscript}/ui.omg;
+use {gui}/ui.omg;
 use {scribe}/edit.omg;
 use {scribe}/layout.omg;
 use {scribe}/font.omg;

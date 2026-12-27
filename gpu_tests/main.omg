@@ -2,8 +2,8 @@ use {omega}/language/core/memory/unsafe.omg;
 use {omega}/language/core/authority/presentation_authority.omg as presentation;
 use {omega}/language/core/process/process_exit.omg as process;
 use {gpu}/gpu.omg;
-use {manuscript}/ui.omg;
-use {manuscript_gpu}/painter.omg;
+use {gui}/ui.omg;
+use {gui_gpu}/painter.omg;
 
 // Cross the 64-instance boundary. The final rounded rectangle must remain
 // above the first batch, and its clipped right half must stay blue.

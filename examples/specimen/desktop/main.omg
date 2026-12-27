@@ -91,7 +91,7 @@ public machine main()
     w.minimum_width = 960;
     w.minimum_height = 624;
     let ok: bool8 = match size > 0u64 && size <= 2097152u64 && |scene|::frame(@mutable state,@font[..size],@mutable pixels[..],|scene|::Event { .. })
-        && |api|::WindowHost::open_hidden(@mutable w, "Manuscript", bounds) {
+        && |api|::WindowHost::open_hidden(@mutable w, "Gui", bounds) {
         true -> {
             pack(@pixels[..],@mutable words[..],0u64);
             let ran: bool8 = |api|::WindowHost::show(@mutable w) && |api|::WindowHost::present(@mutable w,@words[..])

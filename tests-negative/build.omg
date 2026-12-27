@@ -3,7 +3,7 @@ use {omega}/build/dependency.omg;
 use {omega}/language/core/process/process_exit.omg as exit;
 
 machine build(builder: @mutable BuildPlan) {
-    builder.product = BuildProduct::Application { name: "manuscript_tests" };
+    builder.product = BuildProduct::Application { name: "gui_tests" };
     let services: [BoundaryServiceReference; 1] = [Build::service::<|exit|::ProcessExit>(builder)];
     _ = |dependency|::add(builder, |dependency|::from_source(Source::Bundled { name: "system" }), @services[..]);
     _ = Build::dependency(builder, |dependency|::from_source(Source::Path { location: ".." }));
