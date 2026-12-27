@@ -1,0 +1,16 @@
+use {omega}/language/core/memory/unsafe.omg;
+use {omega}/language/core/authority/presentation_authority.omg as presentation;
+use {omega}/build/dependency.omg;
+
+machine build(
+    builder: @mutable BuildPlan
+) {
+    builder.product = BuildProduct::Package { name: "manuscript_gpu" };
+    Build::enable_unsafe::<|unsafe|::ForeignCodeExecution>(builder);
+    let allowed: [BoundaryServiceReference; 2] = [
+        Build::service::<|unsafe|::ForeignCodeExecution>(builder),
+        Build::service::<|presentation|::SurfacePresentation>(builder)
+    ];
+    _ = |dependency|::add(builder, |dependency|::from_source(Source::Path { location: ".." }));
+    _ = |dependency|::add(builder, |dependency|::from_source(Source::Path { location: "../../Gpu/source" }), @allowed[..]);
+}

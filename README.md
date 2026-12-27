@@ -6,6 +6,24 @@ A freestanding immediate-mode GUI core written in Omega. Applications use ordina
 
 [Run the native type specimen](SPECIMEN.md) or use the optional [software painter](software/painter.omg) to draw text and rounded rectangles with Scribe and Illumination.
 
+## GPU painter
+
+The optional [GPU painter](gpu/painter.omg) writes into the application's open [Gpu](https://github.com/CathedralOS/Gpu) pass. Core layout and input remain freestanding. Check out `Gpu` beside `Manuscript`, then add `Manuscript`, `Manuscript/gpu` and `Gpu/source` as shown in the [example build](gpu_tests/build.omg).
+
+Open a painter once per device with the logical canvas dimensions. Use `fill` for clipped rectangles and rounded corners, and `bitmap` for small one-bit masks up to 8×8. Colors use 0xRRGGBBAA. The painter batches up to 64 instances per draw. Flush before switching renderers or submitting. Close the painter before closing the device. The software painter still handles Scribe outline text.
+
+```omega
+let painted: bool8 = |painter|::fill(@mutable painter, @mutable pass, button, clip, 6, 0x3467d4ff)
+    && |painter|::flush(@mutable painter, @mutable pass);
+```
+
+Run the [hardware check](gpu_tests/main.omg) on macOS. It verifies clipping, rounding, batch order and bitmap coverage from GPU readback.
+
+```sh
+omega build --offline --build-dir build/gpu gpu_tests/build.omg
+MTL_DEBUG_LAYER=1 build/gpu/manuscript_gpu_check
+```
+
 ## Use
 
 Add a dependency to your application's existing `build.omg`, then import `{manuscript}/ui.omg`. A sibling checkout can use this declaration.

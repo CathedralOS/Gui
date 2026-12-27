@@ -1,0 +1,23 @@
+use {omega}/build/dependency.omg;
+use {omega}/language/core/process/process_exit.omg as process;
+use {omega}/language/core/memory/unsafe.omg;
+use {omega}/language/core/authority/presentation_authority.omg as presentation;
+use main.omg;
+
+machine build(
+    builder: @mutable BuildPlan
+) {
+    builder.product = BuildProduct::Application { name: "manuscript_gpu_check" };
+    Build::enable_unsafe::<|unsafe|::ForeignCodeExecution>(builder);
+    let allowed: [BoundaryServiceReference; 3] = [
+        Build::service::<|unsafe|::ForeignCodeExecution>(builder),
+        Build::service::<|presentation|::SurfacePresentation>(builder),
+        Build::service::<|process|::ProcessExit>(builder)
+    ];
+    _ = |dependency|::add(builder, |dependency|::from_source(Source::Bundled { name: "system" }), @allowed[..]);
+    _ = |dependency|::add(builder, |dependency|::from_source(Source::Path { location: ".." }), @allowed[..]);
+    _ = |dependency|::add(builder, |dependency|::from_source(Source::Path { location: "../gpu" }), @allowed[..]);
+    _ = |dependency|::add(builder, |dependency|::from_source(Source::Path { location: "../../Gpu/source" }), @allowed[..]);
+    Build::bind(builder, macos_arm64::ProgramEntry, |main|::start);
+    Build::bind(builder, macos_x86_64::ProgramEntry, |main|::start);
+}

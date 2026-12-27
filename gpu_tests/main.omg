@@ -1,0 +1,61 @@
+use {omega}/language/core/memory/unsafe.omg;
+use {omega}/language/core/authority/presentation_authority.omg as presentation;
+use {omega}/language/core/process/process_exit.omg as process;
+use {gpu}/gpu.omg;
+use {manuscript}/ui.omg;
+use {manuscript_gpu}/painter.omg;
+
+// Cross the 64-instance boundary. The final rounded rectangle must remain
+// above the first batch, and its clipped right half must stay blue.
+machine backdrop(
+    painter: @mutable |painter|::Painter,
+    pass: @mutable |gpu|::Pass,
+    area: |ui|::Rect,
+    count: u32
+) -> bool8
+    terminates by count
+    reaches |unsafe|::ForeignCodeExecution + |presentation|::SurfacePresentation
+{
+    let ok: bool8 = |painter|::fill(painter, pass, area, area, 0, 0x0000ffff);
+    transition {
+        !ok -> false,
+        count > 1 -> backdrop(painter, pass, area, count - 1),
+        _ -> true
+    }
+}
+
+public machine start()
+    reaches |unsafe|::ForeignCodeExecution + |presentation|::SurfacePresentation + |process|::ProcessExit
+{
+    mutable device: |gpu|::Device;
+    mutable surface: |gpu|::Texture;
+    mutable pass: |gpu|::Pass;
+    mutable painter: |painter|::Painter;
+    mutable pixels: [u8; 256];
+    let all: |ui|::Rect = |ui|::rect(0, 0, 8, 8);
+    let left: |ui|::Rect = |ui|::rect(0, 0, 4, 8);
+    let result: i32 = match {
+        !|gpu|::Graphics::open(@mutable device) -> 1,
+        !|gpu|::Graphics::create_texture(@device, @mutable surface, 8, 8, true) -> 2,
+        !|painter|::open(@mutable painter, @device, 8, 8) -> 3,
+        !|gpu|::Graphics::begin_pass(@device, @mutable pass, @surface, true) -> 4,
+        !backdrop(@mutable painter, @mutable pass, all, 64) -> 5,
+        !|painter|::fill(@mutable painter, @mutable pass, all, left, 4, 0xff0000ff) -> 6,
+        !|painter|::bitmap(@mutable painter, @mutable pass, all, all, 0x00ff00ff, 1, 8, 8) -> 7,
+        !|painter|::flush(@mutable painter, @mutable pass) || !|gpu|::Graphics::submit(@mutable pass, true) -> 8,
+        !|gpu|::Graphics::readback(@surface, @mutable pixels[..]) -> 9,
+        pixels[0] != 255 || pixels[2] != 0 -> 10,
+        pixels[29] != 255 || pixels[28] != 0 -> 11,
+        pixels[110] != 255 || pixels[108] != 0 -> 12,
+        pixels[112] != 255 || pixels[114] != 0 -> 13,
+        _ -> 0
+    };
+    |gpu|::Graphics::cancel(@mutable pass);
+    |painter|::close(@mutable painter);
+    |gpu|::Graphics::destroy_texture(@mutable surface);
+    |gpu|::Graphics::close(@mutable device);
+    match result != 0 {
+        true -> |process|::ProcessExit::exit_process(result),
+        false -> {}
+    };
+}

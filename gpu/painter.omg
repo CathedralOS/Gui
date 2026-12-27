@@ -1,0 +1,178 @@
+use {gpu}/shader.omg as shaders;
+use {omega}/language/core/memory/unsafe.omg;
+use {omega}/language/core/authority/presentation_authority.omg as presentation;
+use {omega}/language/core/numeric/numeric_conversion.omg as cv;
+use {gpu}/gpu.omg;
+use {manuscript}/ui.omg;
+
+// Sixteen words per instance fit 64 controls into the inline constant limit.
+public data Painter {
+    pipeline: |gpu|::Pipeline;
+    words: [u32; 1024];
+    used: u64;
+    width: u32;
+    height: u32;
+}
+
+public machine open(
+    painter: @mutable Painter,
+    device: @|gpu|::Device,
+    width: u32,
+    height: u32
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution + |presentation|::SurfacePresentation
+{
+    mutable scratch: [u8; 4096];
+    let source: [@[u8]; 31] = [
+        "#include <metal_stdlib>",
+        "using namespace metal;",
+        "struct Box { int4 area; int4 clip; uint4 paint; uint4 canvas; };",
+        "struct Varying { float4 position [[position]]; float2 local; uint index [[flat]]; };",
+        "vertex Varying place(uint vertexIndex [[vertex_id]],uint instance [[instance_id]],constant Box *boxes [[buffer(0)]]) {",
+        "    float2 corners[] = {{0,0},{1,0},{0,1},{0,1},{1,0},{1,1}};",
+        "    Box box = boxes[instance];",
+        "    float2 size = float2(box.area.zw);",
+        "    float2 local = corners[vertexIndex] * size;",
+        "    float2 ndc = (float2(box.area.xy) + local) / float2(box.canvas.xy) * float2(2,-2) + float2(-1,1);",
+        "    return {float4(ndc,0,1),local,instance};",
+        "}",
+        "fragment float4 paint(Varying input [[stage_in]], constant Box *boxes [[buffer(0)]]) {",
+        "    Box box = boxes[input.index];",
+        "    float2 point = float2(box.area.xy) + input.local;",
+        "    if (any(point < float2(box.clip.xy)) || any(point >= float2(box.clip.xy)+float2(box.clip.zw))) discard_fragment();",
+        "    float2 size = float2(box.area.zw);",
+        "    uint color = box.paint.x;",
+        "    float4 rgba = float4(color >> 24,(color >> 16) & 255,(color >> 8) & 255,color & 255) / 255.0;",
+        "    if (box.canvas.z > 0) {",
+        "        uint2 cell = min(uint2(input.local / size * float2(box.canvas.zw)),box.canvas.zw-1);",
+        "        uint bits = (cell.y < 4 ? box.paint.z : box.paint.w);",
+        "        if (((bits >> ((cell.y%4)*8 + box.canvas.z-1-cell.x)) & 1) == 0) discard_fragment();",
+        "    } else if (box.paint.y > 0) {",
+        "        float radius = min(float(box.paint.y),min(size.x,size.y)*0.5);",
+        "        float2 delta = abs(input.local - size*0.5) - size*0.5 + radius;",
+        "        float distance = length(max(delta,0.0)) + min(max(delta.x,delta.y),0.0) - radius;",
+        "        rgba.a *= saturate(0.5 - distance/max(fwidth(distance),0.001));",
+        "    }",
+        "    return rgba;",
+        "}"
+    ];
+    let ok: bool8 = width > 0 && height > 0 && |shaders|::compile(device, @mutable painter.pipeline, @source[..], @mutable scratch[..], "place", "paint", true);
+    match ok {
+        true -> {
+            painter.width = width;
+            painter.height = height;
+            painter.used = 0;
+        },
+        false -> {}
+    };
+    ok
+}
+
+public machine close(
+    painter: @mutable Painter
+)
+    reaches |unsafe|::ForeignCodeExecution + |presentation|::SurfacePresentation
+{
+    |gpu|::Graphics::destroy_pipeline(@mutable painter.pipeline);
+    painter.width = 0;
+    painter.height = 0;
+    painter.used = 0;
+}
+
+public machine flush(
+    painter: @mutable Painter,
+    pass: @mutable |gpu|::Pass
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution + |presentation|::SurfacePresentation
+{
+    let count: u64 = painter.used;
+    painter.used = 0;
+    let ok: bool8 = match {
+        count == 0 -> true,
+        count > painter.words.length || count % 16u64 != 0 -> false,
+        _ ->
+            |gpu|::Graphics::bind_pipeline(pass, @painter.pipeline) && |gpu|::Graphics::vertex_words(pass, 0, @painter.words[..count]) && |gpu|::Graphics::fragment_words(
+                pass,
+                0,
+                @painter.words[..count]
+            ) && |gpu|::Graphics::draw(pass, 0, 6, (count / 16u64) as u32)
+    };
+    ok
+}
+
+machine queue(
+    painter: @mutable Painter,
+    pass: @mutable |gpu|::Pass,
+    area: |ui|::Rect,
+    clip: |ui|::Rect,
+    radius: u32,
+    rgba: u32,
+    mask: u64,
+    columns: u32,
+    rows: u32
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution + |presentation|::SurfacePresentation
+{
+    let visible: |ui|::Rect = |ui|::intersect(area, clip);
+    let ok: bool8 = match {
+        painter.width == 0 || painter.height == 0 -> false,
+        visible.w <= 0 || visible.h <= 0 -> true,
+        painter.used == 1024 && !flush(painter, pass) -> false,
+        _ -> {
+            let start: u64 = painter.used;
+            match start <= 1008 {
+                true -> {
+                    painter.words[start] = |cv|::narrow_i32_to_u32_wrapping(area.x);
+                    painter.words[start + 1] = |cv|::narrow_i32_to_u32_wrapping(area.y);
+                    painter.words[start + 2] = |cv|::narrow_i32_to_u32_wrapping(area.w);
+                    painter.words[start + 3] = |cv|::narrow_i32_to_u32_wrapping(area.h);
+                    painter.words[start + 4] = |cv|::narrow_i32_to_u32_wrapping(visible.x);
+                    painter.words[start + 5] = |cv|::narrow_i32_to_u32_wrapping(visible.y);
+                    painter.words[start + 6] = |cv|::narrow_i32_to_u32_wrapping(visible.w);
+                    painter.words[start + 7] = |cv|::narrow_i32_to_u32_wrapping(visible.h);
+                    painter.words[start + 8] = rgba;
+                    painter.words[start + 9] = radius;
+                    painter.words[start + 10] = (mask & 4294967295u64) as u32;
+                    painter.words[start + 11] = (mask >> 32u8) as u32;
+                    painter.words[start + 12] = painter.width;
+                    painter.words[start + 13] = painter.height;
+                    painter.words[start + 14] = columns;
+                    painter.words[start + 15] = rows;
+                    painter.used = start + 16;
+                    true
+                },
+                false -> false
+            }
+        }
+    };
+    ok
+}
+
+public machine fill(
+    painter: @mutable Painter,
+    pass: @mutable |gpu|::Pass,
+    area: |ui|::Rect,
+    clip: |ui|::Rect,
+    radius: u32,
+    rgba: u32
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution + |presentation|::SurfacePresentation
+{
+    queue(painter, pass, area, clip, radius, rgba, 0, 0, 0)
+}
+
+// One byte per row, top row first, most significant used bit on the left.
+public machine bitmap(
+    painter: @mutable Painter,
+    pass: @mutable |gpu|::Pass,
+    area: |ui|::Rect,
+    clip: |ui|::Rect,
+    rgba: u32,
+    mask: u64,
+    columns: u32,
+    rows: u32
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution + |presentation|::SurfacePresentation
+{
+    columns > 0 && columns <= 8 && rows > 0 && rows <= 8 && queue(painter, pass, area, clip, 0, rgba, mask, columns, rows)
+}
