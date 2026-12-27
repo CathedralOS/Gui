@@ -2,6 +2,8 @@
 
 A freestanding immediate-mode GUI core written in Omega. Applications use ordinary machines to lay out rectangles, route input and paint their own controls. The core has no window, drawing, heap or font dependency.
 
+[Design, extension boundaries and Squalr-Omega adoption](DESIGN.md)
+
 [Run the native type specimen](SPECIMEN.md) or use the optional [software painter](software/painter.omg) to draw text and rounded rectangles with Scribe and Illumination.
 
 ## Use
