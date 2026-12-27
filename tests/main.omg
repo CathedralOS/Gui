@@ -1,7 +1,7 @@
-use {manuscript}/flex.omg as flex;
-use {manuscript}/damage.omg as damage;
-use {manuscript}/scroll.omg as scroll;
-use {manuscript}/ui.omg as ui;
+use {gui}/flex.omg as flex;
+use {gui}/damage.omg as damage;
+use {gui}/scroll.omg as scroll;
+use {gui}/ui.omg as ui;
 use {omega}/language/core/process/process_exit.omg as exit;
 
 machine layout() -> bool8 {

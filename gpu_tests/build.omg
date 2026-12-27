@@ -7,7 +7,7 @@ use main.omg;
 machine build(
     builder: @mutable BuildPlan
 ) {
-    builder.product = BuildProduct::Application { name: "manuscript_gpu_check" };
+    builder.product = BuildProduct::Application { name: "gui_gpu_check" };
     Build::enable_unsafe::<|unsafe|::ForeignCodeExecution>(builder);
     let allowed: [BoundaryServiceReference; 3] = [
         Build::service::<|unsafe|::ForeignCodeExecution>(builder),

@@ -1,4 +1,4 @@
-# Manuscript design and downstream adoption
+# Gui design and downstream adoption
 
 Start with one control in an existing window. An application can adopt [input routing](ui.omg) while retaining every pixel of its current renderer. It can also use the [software painter](software/painter.omg) without adopting the input router. These are separate decisions.
 
@@ -7,8 +7,8 @@ Start with one control in an existing window. An application can adopt [input ro
 | Owner | Responsibility | Example contribution |
 | --- | --- | --- |
 | Application | Model identity, commands, appearance, focus policy, native events and window lifetime | A searchable combo box or a draggable column divider |
-| Manuscript core | Geometry, layout, interaction, scroll and damage | A reusable variable-height row index with scroll anchoring |
-| Manuscript/software | Converting UI geometry and measured text to draw calls | Alignment and clipping for a premeasured run |
+| Gui core | Geometry, layout, interaction, scroll and damage | A reusable variable-height row index with scroll anchoring |
+| Gui/software | Converting UI geometry and measured text to draw calls | Alignment and clipping for a premeasured run |
 | [Scribe](https://github.com/CathedralOS/Scribe/blob/main/DESIGN.md) | Font tables, positioned glyphs, byte offsets and text edits | Shared line breaking or cluster-aware caret movement |
 | [Illumination](https://github.com/CathedralOS/Illumination/blob/main/DESIGN.md) | Paths, coverage, paint and compositing | A reusable stroke style or gradient |
 
@@ -35,26 +35,26 @@ These are proposed integration points against [Squalr-Omega at 9f3c9f5](https://
 
 ### Dependencies
 
-Check out `Squalr-Omega`, `Manuscript`, `Illumination` and `Scribe` as siblings. In the desktop package's `squalr/build.omg`, add only the first line for layout and input. The remaining lines enable the same imports as the [specimen](examples/specimen/build.omg).
+Check out `Squalr-Omega`, `Gui`, `Illumination` and `Scribe` as siblings. In the desktop package's `squalr/build.omg`, add only the first line for layout and input. The remaining lines enable the same imports as the [specimen](examples/specimen/build.omg).
 
 ```omega
-    _ = Build::dependency(builder, |dependency|::from_source(Source::Path { location: "../../Manuscript" }));
-    _ = Build::dependency(builder, |dependency|::from_source(Source::Path { location: "../../Manuscript/software" }));
+    _ = Build::dependency(builder, |dependency|::from_source(Source::Path { location: "../../Gui" }));
+    _ = Build::dependency(builder, |dependency|::from_source(Source::Path { location: "../../Gui/software" }));
     _ = Build::dependency(builder, |dependency|::from_source(Source::Path { location: "../../Illumination" }));
     _ = Build::dependency(builder, |dependency|::from_source(Source::Path { location: "../../Scribe" }));
 ```
 
-The core imports as `{manuscript}`, the painter as `{manuscript_software}/painter.omg`. The optional packages use relative sibling dependencies. Keep the directory names and case. For a reproducible consumer build, record the three revisions together. A standalone Git dependency on the software subdirectory has no guarantee of resolving its two siblings.
+The core imports as `{gui}`, the painter as `{gui_software}/painter.omg`. The optional packages use relative sibling dependencies. Keep the directory names and case. For a reproducible consumer build, record the three revisions together. A standalone Git dependency on the software subdirectory has no guarantee of resolving its two siblings.
 
 ### First change to try
 
 Route one toolbar region containing [icon buttons](https://github.com/CathedralOS/Squalr-Omega/blob/9f3c9f511039707dda0eb54a089102d8b7ccdc47/squalr/src/ui/widgets/controls/icon_button.omg). Keep its existing layout, command dispatch and painting. Add one slot per button to persistent view state. Register with `CLICK | FOCUS` when enabled. For the old hover painter pass the original rectangle only when the response is hovered. Dispatch through one input path. Check disabled and overlapping controls, a release outside the button, Tab traversal and focus loss. Retire the legacy hit test for that region once the behavior agrees.
 
-The [geometry module](https://github.com/CathedralOS/Squalr-Omega/blob/9f3c9f511039707dda0eb54a089102d8b7ccdc47/squalr/src/ui/geometry.omg) uses half-open edges. Manuscript uses an origin and extent. Keep both hit testing and rendering in a consistent coordinate system. Apply [viewport and DPI conversion](https://github.com/CathedralOS/Squalr-Omega/blob/9f3c9f511039707dda0eb54a089102d8b7ccdc47/squalr/src/ui/viewport.omg) once per boundary. If the existing painter scales logical coordinates, keep layout in that space. A raw Illumination surface needs buffer pixels.
+The [geometry module](https://github.com/CathedralOS/Squalr-Omega/blob/9f3c9f511039707dda0eb54a089102d8b7ccdc47/squalr/src/ui/geometry.omg) uses half-open edges. Gui uses an origin and extent. Keep both hit testing and rendering in a consistent coordinate system. Apply [viewport and DPI conversion](https://github.com/CathedralOS/Squalr-Omega/blob/9f3c9f511039707dda0eb54a089102d8b7ccdc47/squalr/src/ui/viewport.omg) once per boundary. If the existing painter scales logical coordinates, keep layout in that space. A raw Illumination surface needs buffer pixels.
 
 ```omega
 use src/ui/geometry.omg;
-use {manuscript}/ui.omg;
+use {gui}/ui.omg;
 
 machine bounds(area: |geometry|::Rect) -> |ui|::Rect {
     let width: i32 = |geometry|::sub(area.right, area.left);
@@ -73,10 +73,10 @@ machine rgba(color: u32, opacity: u8) -> u32 {
 ### Subsequent changes
 
 - **Lists.** Keep [scrollbar appearance and grab policy](https://github.com/CathedralOS/Squalr-Omega/blob/9f3c9f511039707dda0eb54a089102d8b7ccdc47/squalr/src/ui/widgets/scroll_bar.omg) local. Use `scroll::rows` for fixed-height lists. Retain its 64-bit offset instead of narrowing it to the thumb's travel range.
-- **Painting.** [Squalr's Painter](https://github.com/CathedralOS/Squalr-Omega/blob/9f3c9f511039707dda0eb54a089102d8b7ccdc47/squalr/src/ui/draw/software_surface.omg) uses native device handles. Manuscript's `Painter` borrows slices. Start with an offscreen panel. Compare colors, clipping and presentation using [Illumination's conversion checks](https://github.com/CathedralOS/Illumination/blob/main/DESIGN.md#host-adaptation).
+- **Painting.** [Squalr's Painter](https://github.com/CathedralOS/Squalr-Omega/blob/9f3c9f511039707dda0eb54a089102d8b7ccdc47/squalr/src/ui/draw/software_surface.omg) uses native device handles. Gui's `Painter` borrows slices. Start with an offscreen panel. Compare colors, clipping and presentation using [Illumination's conversion checks](https://github.com/CathedralOS/Illumination/blob/main/DESIGN.md#host-adaptation).
 - **Text.** Move measurement, hit testing and drawing for a single field together. Preserve the existing platform path for unsupported runs. Follow [Scribe's field migration](https://github.com/CathedralOS/Scribe/blob/main/DESIGN.md#one-search-field).
 
-## Extending Manuscript
+## Extending Gui
 
 Give a core change a small regression in [tests/main.omg](tests/main.omg) that exercises several samples and checks who owns focus, capture and the action. Run `./check.sh`. For paint changes also run `./specimen.sh headless` with the sibling checkouts. Verify desktop input in the consuming app at normal and fractional display scale. A passing offscreen test cannot establish platform parity.
 

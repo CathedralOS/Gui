@@ -1,4 +1,4 @@
-# Manuscript
+# Gui
 
 A freestanding immediate-mode GUI core written in Omega. Applications use ordinary machines to lay out rectangles, route input and paint their own controls. The core has no window, drawing, heap or font dependency.
 
@@ -8,7 +8,7 @@ A freestanding immediate-mode GUI core written in Omega. Applications use ordina
 
 ## GPU painter
 
-The optional [GPU painter](gpu/painter.omg) writes into the application's open [Gpu](https://github.com/CathedralOS/Gpu) pass. Core layout and input remain freestanding. Check out `Gpu` beside `Manuscript`, then add `Manuscript`, `Manuscript/gpu` and `Gpu/source` as shown in the [example build](gpu_tests/build.omg).
+The optional [GPU painter](gpu/painter.omg) writes into the application's open [Gpu](https://github.com/CathedralOS/Gpu) pass. Core layout and input remain freestanding. Check out `Gpu` beside `Gui`, then add `Gui`, `Gui/gpu` and `Gpu/source` as shown in the [example build](gpu_tests/build.omg).
 
 Open a painter once per device with the logical canvas dimensions. Use `fill` for clipped rectangles and rounded corners, and `bitmap` for small one-bit masks up to 8×8. Colors use 0xRRGGBBAA. The painter batches up to 64 instances per draw. Flush before switching renderers or submitting. Close the painter before closing the device. The software painter still handles Scribe outline text.
 
@@ -21,21 +21,21 @@ Run the [hardware check](gpu_tests/main.omg) on macOS. It verifies clipping, rou
 
 ```sh
 omega build --offline --build-dir build/gpu gpu_tests/build.omg
-MTL_DEBUG_LAYER=1 build/gpu/manuscript_gpu_check
+MTL_DEBUG_LAYER=1 build/gpu/gui_gpu_check
 ```
 
 ## Use
 
-Add a dependency to your application's existing `build.omg`, then import `{manuscript}/ui.omg`. A sibling checkout can use this declaration.
+Add a dependency to your application's existing `build.omg`, then import `{gui}/ui.omg`. A sibling checkout can use this declaration.
 
 ```omega
-_ = Build::dependency(builder, |dependency|::from_source(Source::Path { location: "../Manuscript" }));
+_ = Build::dependency(builder, |dependency|::from_source(Source::Path { location: "../Gui" }));
 ```
 
 Keep one zero-initialized `Ui` per input surface and one zero-initialized `Slot` with each independently interactive object. A label, decoration or background that only needs drawing can use layout directly. Supply one input sample per call. For an entire click, send both the press and release in order even when they occur between display refreshes.
 
 ```omega
-use {manuscript}/ui.omg as ui;
+use {gui}/ui.omg as ui;
 
 machine toolbar(
     ctx: @mutable |ui|::Ui,
@@ -73,11 +73,11 @@ Fully clipped, disabled or omitted objects lose capture and focus. Querying an o
 
 Rectangles use signed device coordinates and half-open edges. `horizontal` and `vertical` construct cursors. `allocate` reserves the requested dimensions, `take` fills the cross axis and `remaining` reports unused space. `child` creates a new independent cursor clipped to the parent. Content retains its full dimensions even when partially outside the viewport.
 
-`visible_rows` returns the half-open range `[first, end)` for a fixed-height list. Add `y` to the viewport top to position the first row. Work is constant regardless of row count. For persistent scroll state use `{manuscript}/scroll.omg`. Its `rows` machine clamps a 64-bit pixel offset after content changes and returns both the visible range and the unconsumed wheel delta. Send deltas to the innermost viewport first and forward the remainder to its parent.
+`visible_rows` returns the half-open range `[first, end)` for a fixed-height list. Add `y` to the viewport top to position the first row. Work is constant regardless of row count. For persistent scroll state use `{gui}/scroll.omg`. Its `rows` machine clamps a 64-bit pixel offset after content changes and returns both the visible range and the unconsumed wheel delta. Send deltas to the innermost viewport first and forward the remainder to its parent.
 
 ### Splitting a row or column
 
-Import `{manuscript}/flex.omg` as `flex` to split a cursor's remaining area without advancing it. Each track describes one child layout. For a 103-pixel row, two 3-pixel gaps and a fixed 20-pixel strip leave 77 pixels. Weights of one and two split that into 26 and 51 pixels.
+Import `{gui}/flex.omg` as `flex` to split a cursor's remaining area without advancing it. Each track describes one child layout. For a 103-pixel row, two 3-pixel gaps and a fixed 20-pixel strip leave 77 pixels. Weights of one and two split that into 26 and 51 pixels.
 
 ```omega
 let row: |ui|::Layout = |ui|::horizontal(|ui|::rect(0, 0, 103, 20), 3);
@@ -94,10 +94,18 @@ Each child inherits the parent clip and has its own direction and gap. A track c
 
 ### Damage
 
-Use `{manuscript}/damage.omg` with a caller-owned slice of rectangles. Start each repaint with `begin(viewport)`, call `add` for each affected region and `moved` for both the old and new bounds of moving content. Iterate `region` from zero up to the returned state's exclusive `count`. Keep the same scratch slice for the entire pass. The list coalesces overlaps and preserves distant updates. If scratch fills up, the renderer can repaint the conservative union returned by `region`, even with zero scratch capacity. Include antialiasing and effect margins in invalidations.
+Use `{gui}/damage.omg` with a caller-owned slice of rectangles. Start each repaint with `begin(viewport)`, call `add` for each affected region and `moved` for both the old and new bounds of moving content. Iterate `region` from zero up to the returned state's exclusive `count`. Keep the same scratch slice for the entire pass. The list coalesces overlaps and preserves distant updates. If scratch fills up, the renderer can repaint the conservative union returned by `region`, even with zero scratch capacity. Include antialiasing and effect margins in invalidations.
 
 ## Verification
 
-Run `./check.sh` with Omega on PATH or set `OMEGA` to the compiler executable. The native [tests](tests/main.omg) exercise clipping, weighted layout, activation, pointer capture, cancellation, ownership transfer, reordered and virtualized rows, keyboard traversal, 64-bit offsets and damage overflow. A [negative fixture](tests-negative/main.omg) checks that reusing a transferred slot fails compilation.
+Run the positive test program, then check the expected ownership error from the negative fixture.
+
+```sh
+omega build --offline --build-dir build/core tests/build.omg
+build/core/gui_tests
+omega build --offline --build-dir build/negative tests-negative/build.omg
+```
+
+The final command must report that owned storage is used after its value was transferred or consumed. The native [tests](tests/main.omg) exercise clipping, weighted layout, activation, pointer capture, cancellation, ownership transfer, reordered and virtualized rows, keyboard traversal, 64-bit offsets and damage overflow. A [negative fixture](tests-negative/main.omg) checks that reusing a transferred slot fails compilation.
 
 The initial core supports one pointer, integer coordinates, fixed-height virtual lists and explicit damage. Text input, IME, accessibility and platform event translation belong to subsequent integration work.
