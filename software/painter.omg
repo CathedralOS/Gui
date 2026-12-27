@@ -1,0 +1,67 @@
+// Borrow all working storage once for a paint pass. A clip is just a Surface
+// value, so there is no clip stack to balance when leaving a child layout.
+use {manuscript}/ui.omg;
+use {illumination}/draw.omg;
+use {illumination}/path.omg;
+use {scribe}/font.omg;
+use {scribe}/outline.omg;
+use {scribe}/layout.omg;
+use {scribe_illumination}/paint.omg;
+use {omega}/language/core/numeric/numeric_conversion.omg as cv;
+
+public data Painter<'dst, 'font, 'layout, 'points, 'edges, 'scratch> {
+    pixels: @'dst mutable [u8];
+    font_bytes: @'font [u8];
+    face: |font|::Face;
+    glyphs: @'layout mutable [|layout|::Glyph];
+    points: @'points mutable [|outline|::Point];
+    edges: @'edges mutable [|path|::Edge];
+    scratch: @'scratch mutable [i32];
+}
+
+public machine clip(s: |draw|::Surface, area: |ui|::Rect) -> |draw|::Surface {
+    |draw|::clip(s,area.x,area.y,area.w,area.h)
+}
+
+public machine fill(p: @mutable Painter, s: |draw|::Surface, area: |ui|::Rect, radius: i32, rgba: u32) -> bool8 terminates? {
+    |draw|::rect(p.pixels,s,area.x,area.y,area.w,area.h,radius,rgba)
+}
+
+// Explicit origin and baseline. Keep the data, glyph and scratch slices in
+// separate fields so layout and rasterization can safely reuse the same buffers.
+public machine text(p: @mutable Painter, s: |draw|::Surface, bytes: @[u8], x: i32, baseline: i32,
+    px: u64, rgba: u32) -> bool8 terminates? {
+    let run: |layout|::Line = |layout|::line(p.font_bytes,@p.face,bytes,px,p.glyphs);
+    let style: |paint|::Style = |paint|::Style { x: x, baseline: baseline, pixels: px, rgba: rgba };
+    transition {
+        run.ok -> render(p.font_bytes,@p.face,p.glyphs,run.count,style,p.pixels,s,p.points,p.edges,p.scratch),
+        _ -> false
+    }
+}
+
+// Place text by the unclipped box and clip ink afterwards. Scrolling a
+// partially visible row must not move a centered label inside the row.
+public machine centered(p: @mutable Painter, s: |draw|::Surface, area: |ui|::Rect,
+    bytes: @[u8], px: u64, rgba: u32) -> bool8 terminates? {
+    let run: |layout|::Line = |layout|::line(p.font_bytes,@p.face,bytes,px,p.glyphs);
+    let width: i32 = |cv|::narrow_i64_to_i32_saturating(run.width/64);
+    let a: i32 = |cv|::narrow_i64_to_i32_saturating(|layout|::scale(p.face.ascent,px,p.face.upem)/64);
+    let d: i32 = |cv|::narrow_i64_to_i32_saturating(|layout|::scale(p.face.descent,px,p.face.upem)/64);
+    let x: i32 = |cv|::narrow_i64_to_i32_saturating((area.x as i64) + ((area.w as i64)-(width as i64))/2);
+    let y: i32 = |cv|::narrow_i64_to_i32_saturating((area.y as i64) + ((area.h as i64)+(a as i64)+(d as i64))/2);
+    let style: |paint|::Style = |paint|::Style { x: x, baseline: y, pixels: px, rgba: rgba };
+    let bounds: |draw|::Surface = clip(s,area);
+    transition {
+        run.ok -> render(p.font_bytes,@p.face,p.glyphs,run.count,style,p.pixels,bounds,p.points,p.edges,p.scratch),
+        _ -> false
+    }
+}
+
+machine render(bytes: @[u8], face: @|font|::Face, glyphs: @[|layout|::Glyph], count: u64,
+    style: |paint|::Style, pixels: @mutable [u8], surface: |draw|::Surface, points: @mutable [|outline|::Point],
+    edges: @mutable [|path|::Edge], scratch: @mutable [i32]) -> bool8 terminates? {
+    transition {
+        count <= glyphs.length -> |paint|::line(bytes,face,@glyphs[..count],style,pixels,surface,points,edges,scratch),
+        _ -> false
+    }
+}

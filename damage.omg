@@ -1,0 +1,111 @@
+// Damage uses caller-owned storage. Distant updates stay separate until
+// capacity is exhausted. On overflow one conservative bound is retained,
+// including when the caller provides a zero-length scratch slice.
+use ui.omg as ui;
+
+public data Damage {
+    viewport: |ui|::Rect;
+    count: u64;
+    fallback: bool8;
+    combined: |ui|::Rect;
+}
+
+public machine begin(viewport: |ui|::Rect) -> Damage {
+    Damage { viewport: viewport, .. }
+}
+
+machine cover(a: |ui|::Rect, b: |ui|::Rect) -> |ui|::Rect {
+    let x: i32 = match a.x < b.x { true -> a.x, false -> b.x };
+    let y: i32 = match a.y < b.y { true -> a.y, false -> b.y };
+    let ax: i32 = |ui|::right(a);
+    let bx: i32 = |ui|::right(b);
+    let ay: i32 = |ui|::bottom(a);
+    let by: i32 = |ui|::bottom(b);
+    let right: i32 = match ax > bx { true -> ax, false -> bx };
+    let bottom: i32 = match ay > by { true -> ay, false -> by };
+    |ui|::rect(x, y, right -| x, bottom -| y)
+}
+
+machine joins(a: |ui|::Rect, b: |ui|::Rect) -> bool8 {
+    let common: |ui|::Rect = |ui|::intersect(a, b);
+    (common.w > 0 && common.h > 0)
+        || (a.y == b.y && a.h == b.h && (|ui|::right(a) == b.x || |ui|::right(b) == a.x))
+        || (a.x == b.x && a.w == b.w && (|ui|::bottom(a) == b.y || |ui|::bottom(b) == a.y))
+}
+
+// Merging can introduce a new overlap with an earlier entry. Restart
+// the scan after removing one region, keeping the resulting list disjoint.
+machine insert(damage: @mutable Damage, storage: @mutable [|ui|::Rect], area: |ui|::Rect, pos: u64)
+terminates? {
+    let count: u64 = damage.count;
+    transition {
+        count > storage.length -> collapse(damage),
+        pos < count && pos < storage.length -> check(damage, storage, area, pos, count),
+        count < storage.length -> append(damage, storage, area, count),
+        _ -> collapse(damage)
+    }
+}
+
+machine check(damage: @mutable Damage, storage: @mutable [|ui|::Rect], area: |ui|::Rect, pos: u64, count: u64)
+requires pos < count && count <= storage.length && pos < storage.length
+terminates? {
+    let other: |ui|::Rect = storage[pos];
+    let merge: bool8 = joins(area, other);
+    let next: |ui|::Rect = match merge {
+        true -> {
+            storage[pos] = storage[count - 1u64];
+            damage.count = count - 1u64;
+            cover(area, other)
+        },
+        false -> area
+    };
+    transition merge {
+        true -> insert(damage, storage, next, 0u64),
+        false -> insert(damage, storage, next, pos + 1u64)
+    }
+}
+
+machine append(damage: @mutable Damage, storage: @mutable [|ui|::Rect], area: |ui|::Rect, count: u64)
+requires count < storage.length {
+    storage[count] = area;
+    damage.count = count + 1u64;
+}
+
+machine collapse(damage: @mutable Damage) {
+    damage.fallback = true;
+    damage.count = 1u64;
+}
+
+public machine add(damage: @mutable Damage, storage: @mutable [|ui|::Rect], area: |ui|::Rect)
+terminates? {
+    let clipped: |ui|::Rect = |ui|::intersect(damage.viewport, area);
+    match clipped.w > 0 && clipped.h > 0 {
+        true -> {
+            damage.combined = match damage.count == 0u64 {
+                true -> clipped,
+                false -> cover(damage.combined, clipped)
+            };
+            match !damage.fallback {
+                true -> insert(damage, storage, clipped, 0u64),
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+}
+
+public machine moved(damage: @mutable Damage, storage: @mutable [|ui|::Rect], old: |ui|::Rect, next: |ui|::Rect)
+terminates? {
+    add(damage, storage, old);
+    add(damage, storage, next);
+}
+
+public machine region(damage: @Damage, storage: @[|ui|::Rect], index: u64) -> |ui|::Rect {
+    let result: |ui|::Rect = match {
+        index >= damage.count -> |ui|::Rect { .. },
+        damage.fallback -> damage.combined,
+        index < storage.length -> storage[index],
+        _ -> |ui|::Rect { .. }
+    };
+    result
+}

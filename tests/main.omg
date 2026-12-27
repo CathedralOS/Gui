@@ -1,0 +1,283 @@
+use {manuscript}/flex.omg as flex;
+use {manuscript}/damage.omg as damage;
+use {manuscript}/scroll.omg as scroll;
+use {manuscript}/ui.omg as ui;
+use {omega}/language/core/process/process_exit.omg as exit;
+
+machine layout() -> bool8 {
+    mutable list: |ui|::Layout = |ui|::vertical(|ui|::rect(20, 30, 50, 60), 4);
+    let a: |ui|::Rect = |ui|::take(@mutable list, 10);
+    let b: |ui|::Rect = |ui|::allocate(@mutable list, 80, 50);
+    let unused: |ui|::Rect = |ui|::remaining(@list);
+    mutable nested: |ui|::Layout = |ui|::child(@list, b, true, 2);
+    let c: |ui|::Rect = |ui|::take(@mutable nested, 40);
+    let d: |ui|::Rect = |ui|::take(@mutable nested, 20);
+    let clip: |ui|::Rect = |ui|::intersect(d, nested.clip);
+    let pad: |ui|::Rect = |ui|::inset(a, 2, 3);
+    let edge: |ui|::Rect = |ui|::rect(2147483640, 0, 80, -1);
+    a.x == 20 && a.w == 50 && b.y == 44 && unused.h == 0
+        && c.x == 20 && c.h == 50 && d.x == 62 && d.w == 20 && clip.w == 8 && clip.h == 46
+        && |ui|::contains(clip, 69, 89) && !|ui|::contains(clip, 70, 89)
+        && pad.x == 22 && pad.h == 4 && edge.h == 0 && |ui|::right(edge) == 2147483647
+}
+
+machine scrolling() -> bool8 {
+    let a: |ui|::Rows = |ui|::visible_rows(9000000u64, 20, 120000005, 40);
+    let b: |ui|::Rows = |ui|::visible_rows(4u64, 20, 50, 90);
+    let c: |ui|::Rows = |ui|::visible_rows(4u64, 20, 1000, 90);
+    let d: |ui|::Rows = |ui|::visible_rows(9000000u64, 0, 45, 10);
+    let e: |ui|::Rows = |ui|::visible_rows(4u64, 20, -2, 20);
+    a.first == 6000000u64 && a.end == 6000003u64 && a.y == -5
+        && b.first == 2u64 && b.end == 4u64 && b.y == -10
+        && c.first == 4u64 && c.end == 4u64 && d.end == 0u64 && e.first == 0u64 && e.end == 1u64
+}
+
+machine pair(ctx: @mutable |ui|::Ui, row: @mutable |ui|::Slot, icon: @mutable |ui|::Slot, input: |ui|::Input) {
+    let area: |ui|::Rect = |ui|::rect(0, 0, 120, 28);
+    let clip: |ui|::Rect = |ui|::rect(10, 4, 100, 24);
+    |ui|::begin(ctx, input);
+    |ui|::register(ctx, row, area, clip, |ui|::CLICK | |ui|::DRAG | |ui|::FOCUS);
+    |ui|::register(ctx, icon, |ui|::rect(0, 0, 25, 25), clip, |ui|::CLICK | |ui|::FOCUS);
+    |ui|::resolve(ctx);
+}
+
+machine clicks() -> bool8 {
+    mutable ctx: |ui|::Ui;
+    mutable row: |ui|::Slot;
+    mutable icon: |ui|::Slot;
+    pair(@mutable ctx, @mutable row, @mutable icon, |ui|::Input { x: 6, y: 8, down: true, .. });
+    let clipped: |ui|::Response = |ui|::response(@ctx, @icon);
+    pair(@mutable ctx, @mutable row, @mutable icon, |ui|::Input { x: 20, y: 8, .. });
+    let ignored: |ui|::Response = |ui|::response(@ctx, @icon);
+    pair(@mutable ctx, @mutable row, @mutable icon, |ui|::Input { x: 20, y: 8, down: true, .. });
+    let press: |ui|::Response = |ui|::response(@ctx, @icon);
+    let behind: |ui|::Response = |ui|::response(@ctx, @row);
+    pair(@mutable ctx, @mutable row, @mutable icon, |ui|::Input { x: 20, y: 8, .. });
+    mutable click: |ui|::Response = |ui|::response(@ctx, @icon);
+    |ui|::mark_changed(@mutable click);
+    let other: |ui|::Response = |ui|::response(@ctx, @row);
+    !clipped.hovered && !clipped.pressed && clipped.visible.w == 15 && !ignored.clicked
+        && press.hovered && press.pressed && press.gained_focus && !press.clicked
+        && behind.inside && !behind.hovered && !behind.pressed
+        && click.clicked && click.released && click.changed && !other.clicked
+}
+
+machine drag() -> bool8 {
+    mutable ctx: |ui|::Ui;
+    mutable row: |ui|::Slot;
+    mutable icon: |ui|::Slot;
+    pair(@mutable ctx, @mutable row, @mutable icon, |ui|::Input { x: 30, y: 8, down: true, .. });
+    pair(@mutable ctx, @mutable row, @mutable icon, |ui|::Input { x: 32, y: 8, down: true, .. });
+    let jitter: |ui|::Response = |ui|::response(@ctx, @row);
+    pair(@mutable ctx, @mutable row, @mutable icon, |ui|::Input { x: 20, y: 8, down: true, .. });
+    let start: |ui|::Response = |ui|::response(@ctx, @row);
+    let child: |ui|::Response = |ui|::response(@ctx, @icon);
+    pair(@mutable ctx, @mutable row, @mutable icon, |ui|::Input { x: -20, y: 8, down: true, .. });
+    let outside: |ui|::Response = |ui|::response(@ctx, @row);
+    pair(@mutable ctx, @mutable row, @mutable icon, |ui|::Input { x: 32, y: 8, .. });
+    let release: |ui|::Response = |ui|::response(@ctx, @row);
+    !jitter.dragged && start.drag_started && start.dragged && start.dx == -10 && !child.hovered
+        && outside.dragged && !outside.hovered && !outside.drag_started && outside.dx == -50
+        && release.drag_stopped && !release.clicked && release.dx == 2
+}
+
+machine keyboard() -> bool8 {
+    mutable ctx: |ui|::Ui;
+    mutable row: |ui|::Slot;
+    mutable icon: |ui|::Slot;
+    pair(@mutable ctx, @mutable row, @mutable icon, |ui|::Input { tab: true, .. });
+    let first: |ui|::Response = |ui|::response(@ctx, @row);
+    pair(@mutable ctx, @mutable row, @mutable icon, |ui|::Input { shift: true, tab: true, .. });
+    let back: |ui|::Response = |ui|::response(@ctx, @icon);
+    let other: |ui|::Response = |ui|::response(@ctx, @row);
+    pair(@mutable ctx, @mutable row, @mutable icon, |ui|::Input { activate: true, .. });
+    let chosen: |ui|::Response = |ui|::response(@ctx, @icon);
+    pair(@mutable ctx, @mutable row, @mutable icon, |ui|::Input { tab: true, .. });
+    let wrap: |ui|::Response = |ui|::response(@ctx, @row);
+    first.focused && back.focused && other.lost_focus && !other.focused
+        && chosen.clicked && chosen.focused && !chosen.gained_focus && wrap.gained_focus
+}
+
+machine reorder() -> bool8 {
+    mutable ctx: |ui|::Ui;
+    mutable row: |ui|::Slot;
+    mutable icon: |ui|::Slot;
+    pair(@mutable ctx, @mutable row, @mutable icon, |ui|::Input { x: 45, y: 8, down: true, .. });
+    mutable relocated: |ui|::Slot = move row;
+    let area: |ui|::Rect = |ui|::rect(0, 0, 120, 28);
+    |ui|::begin(@mutable ctx, |ui|::Input { x: 50, y: 9, down: true, .. });
+    |ui|::register(@mutable ctx, @mutable icon, area, area, |ui|::CLICK | |ui|::FOCUS);
+    |ui|::register(@mutable ctx, @mutable relocated, area, area, |ui|::DRAG | |ui|::FOCUS);
+    |ui|::resolve(@mutable ctx);
+    let moved: |ui|::Response = |ui|::response(@ctx, @relocated);
+    |ui|::begin(@mutable ctx, |ui|::Input { x: 50, y: 9, down: true, .. });
+    |ui|::register(@mutable ctx, @mutable icon, area, area, |ui|::CLICK | |ui|::FOCUS);
+    |ui|::resolve(@mutable ctx);
+    let removed: |ui|::Response = |ui|::response(@ctx, @relocated);
+    pair(@mutable ctx, @mutable relocated, @mutable icon, |ui|::Input { x: 50, y: 9, .. });
+    let restored: |ui|::Response = |ui|::response(@ctx, @relocated);
+    moved.dragged && moved.focused && moved.dx == 5 && moved.dy == 1 && !removed.pressed
+        && removed.cancelled && removed.lost_focus && !removed.focused && !restored.clicked && !restored.focused && !restored.released
+}
+
+machine wheel() -> bool8 {
+    mutable state: |scroll|::Scroll;
+    let a: |scroll|::View = |scroll|::rows(@mutable state, 1000000u64, 24, 144, 23999851);
+    let b: |scroll|::View = |scroll|::rows(@mutable state, 1000000u64, 24, 144, 42);
+    let c: |scroll|::View = |scroll|::rows(@mutable state, 200u64, 24, 144, 0);
+    let d: |scroll|::View = |scroll|::rows(@mutable state, 200u64, 24, 144, -4800);
+    state.offset = 4800000001u64;
+    let e: |scroll|::View = |scroll|::rows(@mutable state, 400000000u64, 24, 144, 0);
+    let f: |scroll|::View = |scroll|::rows(@mutable state, 400000000u64, 24, 144, -2147483648);
+    a.rows.first == 999993u64 && a.rows.end == 1000000u64 && a.rows.y == -19
+        && b.remaining == 37 && b.rows.first == 999994u64 && b.rows.y == 0
+        && c.changed && c.rows.first == 194u64 && c.remaining == 0
+        && d.rows.first == 0u64 && d.remaining == -144
+        && e.rows.first == 200000000u64 && e.rows.y == -1 && f.remaining == 0
+        && state.offset == 2652516353u64
+}
+
+machine dirty() -> bool8 terminates? {
+    let view: |ui|::Rect = |ui|::rect(0, 0, 4000, 2000);
+    mutable d: |damage|::Damage = |damage|::begin(view);
+    mutable buffer: [|ui|::Rect; 2];
+    |damage|::moved(@mutable d, @mutable buffer[..], |ui|::rect(-1, -3, 5, 7), |ui|::rect(3998, 1998, 10, 10));
+    let first: |ui|::Rect = |damage|::region(@d, @buffer[..], 0u64);
+    let last: |ui|::Rect = |damage|::region(@d, @buffer[..], 1u64);
+    let apart: bool8 = d.count == 2u64 && first.w == 4 && first.h == 4 && last.w == 2 && last.h == 2;
+    |damage|::add(@mutable d, @mutable buffer[..], |ui|::rect(2, 2, 3997, 1997));
+    let joined: bool8 = d.count == 1u64 && !d.fallback;
+    mutable overflow: |damage|::Damage = |damage|::begin(view);
+    |damage|::moved(@mutable overflow, @mutable buffer[..], first, last);
+    |damage|::add(@mutable overflow, @mutable buffer[..], |ui|::rect(8, 8, 10, 10));
+    let bound: |ui|::Rect = |damage|::region(@overflow, @buffer[..], 0u64);
+    mutable empty: |damage|::Damage = |damage|::begin(view);
+    |damage|::add(@mutable empty, @mutable buffer[..0u64], |ui|::rect(100, 40, 40, 40));
+    let zero: |ui|::Rect = |damage|::region(@empty, @buffer[..0u64], 0u64);
+    apart && joined && overflow.fallback && overflow.count == 1u64 && bound.w == 4000 && bound.h == 2000
+        && empty.count == 1u64 && zero.x == 100 && zero.y == 40
+}
+
+machine virtual_drag() -> bool8 {
+    mutable ctx: |ui|::Ui;
+    mutable first: |ui|::Slot;
+    mutable second: |ui|::Slot;
+    mutable scroll: |scroll|::Scroll;
+    let clip: |ui|::Rect = |ui|::rect(0, 0, 200, 24);
+    let opening: |scroll|::View = |scroll|::rows(@mutable scroll, 1000000u64, 24, 24, 12000000);
+    |ui|::begin(@mutable ctx, |ui|::Input { down: true, x: 20, y: 5, .. });
+    |ui|::register(@mutable ctx, @mutable first, clip, clip, |ui|::CLICK | |ui|::DRAG | |ui|::FOCUS);
+    |ui|::resolve(@mutable ctx);
+    let press: |ui|::Response = |ui|::response(@ctx, @first);
+    let next: |scroll|::View = |scroll|::rows(@mutable scroll, 1000000u64, 24, 24, 24);
+    |ui|::begin(@mutable ctx, |ui|::Input { x: 20, y: 5, .. });
+    |ui|::register(@mutable ctx, @mutable second, clip, clip, |ui|::CLICK | |ui|::FOCUS);
+    |ui|::register(@mutable ctx, @mutable first, |ui|::rect(0, -24, 200, 24), clip, |ui|::CLICK | |ui|::DRAG | |ui|::FOCUS);
+    |ui|::resolve(@mutable ctx);
+    let old: |ui|::Response = |ui|::response(@ctx, @first);
+    let new: |ui|::Response = |ui|::response(@ctx, @second);
+    opening.rows.first == 500000u64 && next.rows.first == 500001u64 && press.pressed && press.focused
+        && old.cancelled && old.lost_focus && !old.clicked && !old.focused && new.hovered && !new.clicked && !new.focused
+}
+
+machine recycle() -> bool8 {
+    mutable ctx: |ui|::Ui;
+    mutable row: |ui|::Slot;
+    mutable icon: |ui|::Slot;
+    pair(@mutable ctx, @mutable row, @mutable icon, |ui|::Input { x: 44, y: 12, down: true, .. });
+    |ui|::recycle(@mutable row);
+    pair(@mutable ctx, @mutable row, @mutable icon, |ui|::Input { x: 44, y: 12, .. });
+    let released: |ui|::Response = |ui|::response(@ctx, @row);
+    pair(@mutable ctx, @mutable row, @mutable icon, |ui|::Input { x: 44, y: 12, down: true, .. });
+    pair(@mutable ctx, @mutable row, @mutable icon, |ui|::Input { x: 64, y: 12, down: true, cancel: true, .. });
+    let cancelled: |ui|::Response = |ui|::response(@ctx, @row);
+    pair(@mutable ctx, @mutable row, @mutable icon, |ui|::Input { x: 70, y: 12, down: true, .. });
+    let resume: |ui|::Response = |ui|::response(@ctx, @row);
+    !released.clicked && !released.released && !released.focused && cancelled.cancelled && !cancelled.dragged
+        && !cancelled.focused && !resume.dragged && !resume.pressed
+}
+
+machine flexible() -> bool8 terminates? {
+    let screen: |ui|::Layout = |ui|::horizontal(|ui|::rect(10, 20, 85, 20), 0);
+    let row: |ui|::Layout = |ui|::child(@screen, |ui|::rect(10, 20, 103, 20), true, 3);
+    let tracks: [|flex|::Track; 3] = [
+        |flex|::Track { fixed: 20, .. },
+        |flex|::Track { weight: 1u32, row: true, gap: 2, .. },
+        |flex|::Track { weight: 2u32, .. }
+    ];
+    mutable panes: [|ui|::Layout; 3];
+    let fits: bool8 = |flex|::split(@row, @tracks[..], @mutable panes[..]);
+    let short: bool8 = |flex|::split(@row, @tracks[..], @mutable panes[..2u64]);
+    let ok: bool8 = fits && !short && panes[0].bounds.w == 20 && panes[1].bounds.x == 33
+        && panes[1].bounds.w == 26 && panes[1].row && panes[1].gap == 2
+        && panes[2].bounds.x == 62 && panes[2].bounds.w == 51 && panes[2].clip.w == 33;
+    let narrow: |ui|::Layout = |ui|::vertical(|ui|::rect(0, 0, 80, 8), 4);
+    let sizes: [|flex|::Track; 3] = [
+        |flex|::Track { fixed: 10, .. },
+        |flex|::Track { fixed: 30, .. },
+        |flex|::Track { weight: 1u32, .. }
+    ];
+    let shrunk: bool8 = |flex|::split(@narrow, @sizes[..], @mutable panes[..]);
+    ok && shrunk && panes[0].bounds.h == 2 && panes[1].bounds.y == 2 && panes[1].bounds.h == 6
+        && panes[2].bounds.y == 8 && panes[2].bounds.h == 0
+}
+
+machine sense(ctx: @mutable |ui|::Ui, slot: @mutable |ui|::Slot, mask: u32, down: bool8, x: i32) -> |ui|::Response {
+    let bounds: |ui|::Rect = |ui|::rect(0, 0, 40, 40);
+    |ui|::begin(ctx, |ui|::Input { down: down, x: x, y: 1, .. });
+    |ui|::register(ctx, slot, bounds, bounds, mask);
+    |ui|::resolve(ctx);
+    |ui|::response(ctx, slot)
+}
+
+machine capabilities() -> bool8 {
+    mutable ctx: |ui|::Ui;
+    mutable slot: |ui|::Slot;
+    let both: u32 = |ui|::DRAG | |ui|::CLICK;
+    let start: |ui|::Response = sense(@mutable ctx, @mutable slot, |ui|::DRAG, true, 1);
+    let end: |ui|::Response = sense(@mutable ctx, @mutable slot, both, false, 1);
+    let start2: |ui|::Response = sense(@mutable ctx, @mutable slot, both, true, 2);
+    let drag: |ui|::Response = sense(@mutable ctx, @mutable slot, both, true, 10);
+    let disabled: |ui|::Response = sense(@mutable ctx, @mutable slot, |ui|::CLICK, true, 12);
+    let up: |ui|::Response = sense(@mutable ctx, @mutable slot, both, false, 12);
+    start.pressed && end.released && !end.clicked && start2.pressed && drag.drag_started
+        && disabled.cancelled && !disabled.pressed && !up.released && !up.clicked
+}
+
+machine bridge() -> bool8 terminates? {
+    // The new horizontal strip misses the first square. Its union with
+    // the upright strip nevertheless covers that square, requiring a rescan.
+    let viewport: |ui|::Rect = |ui|::rect(0, 0, 90, 90);
+    mutable d: |damage|::Damage = |damage|::begin(viewport);
+    mutable buffer: [|ui|::Rect; 2];
+    |damage|::add(@mutable d, @mutable buffer[..], |ui|::rect(5, 5, 10, 10));
+    |damage|::add(@mutable d, @mutable buffer[..], |ui|::rect(30, 0, 10, 30));
+    |damage|::add(@mutable d, @mutable buffer[..], |ui|::rect(0, 25, 40, 10));
+    let merged: |ui|::Rect = |damage|::region(@d, @buffer[..], 0u64);
+    let initial: bool8 = !d.fallback && d.count == 1u64 && merged.w == 40 && merged.h == 35;
+    |damage|::add(@mutable d, @mutable buffer[..], |ui|::rect(50, 2, 1, 1));
+    |damage|::add(@mutable d, @mutable buffer[..], |ui|::rect(70, 2, 1, 1));
+    |damage|::add(@mutable d, @mutable buffer[..], |ui|::rect(89, 89, 5, 5));
+    let last: |ui|::Rect = |damage|::region(@d, @buffer[..], 0u64);
+    initial && d.fallback && d.count == 1u64 && last.w == 90 && last.h == 90
+}
+
+machine main() terminates? reaches |exit|::ProcessExit {
+    let status: i32 = match {
+        !layout() -> 1,
+        !scrolling() -> 2,
+        !clicks() -> 3,
+        !drag() -> 4,
+        !keyboard() -> 5,
+        !reorder() -> 6,
+        !wheel() -> 7,
+        !dirty() -> 8,
+        !virtual_drag() -> 9,
+        !recycle() -> 10,
+        !flexible() -> 11,
+        !capabilities() -> 12,
+        !bridge() -> 13,
+        _ -> 0
+    };
+    |exit|::ProcessExit::exit_process(status);
+}

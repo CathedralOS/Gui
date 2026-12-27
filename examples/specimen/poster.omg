@@ -1,0 +1,161 @@
+use {illumination}/draw.omg;
+use {illumination}/path.omg;
+use {illumination}/pen.omg;
+use {scribe}/font.omg;
+use {scribe}/outline.omg;
+use {scribe}/layout.omg;
+use {manuscript_software}/painter.omg as painter;
+use {manuscript}/ui.omg;
+use {omega}/language/core/numeric/numeric_conversion.omg as cv;
+
+public data View [copy] {
+    title: |ui|::Response;
+    slider: |ui|::Response;
+    red: |ui|::Response;
+    blue: |ui|::Response;
+    green: |ui|::Response;
+    guides: |ui|::Response;
+    reset: |ui|::Response;
+    palette: u32;
+    size: i32;
+    show: bool8;
+    offset: i32;
+    anchor: i32;
+    cursor: i32;
+}
+
+const WHITE: u32 = 0xf6f6f8ffu32;
+const MUTED: u32 = 0xb4b5bcffu32;
+const RULE: u32 = 0x393b41ffu32;
+const PANEL: u32 = 0x212227ffu32;
+const INK: u32 = 0x1c2125ffu32;
+const PAPER: u32 = 0xf4eedfffu32;
+const GOLD: u32 = 0xffbe68ffu32;
+const RED: u32 = 0xf55832ffu32;
+const BLUE: u32 = 0x6385ffffu32;
+const GREEN: u32 = 0x37b894ffu32;
+
+machine ridge(dst: @mutable [u8], s: |draw|::Surface, left: i32, a: i32, b: i32,
+    mid: i32, c: i32, d: i32, right: i32, ink: u32) -> bool8 terminates? {
+    mutable edges: [|path|::Edge; 512];
+    mutable scratch: [i32; 1536];
+    mutable p: |pen|::Pen = |pen|::begin(56*64,left *% 64);
+    p = |pen|::cubic_to(@mutable edges[..],p,176*64,a *% 64,207*64,b *% 64,310*64,mid *% 64);
+    p = |pen|::cubic_to(@mutable edges[..],p,418*64,c *% 64,471*64,d *% 64,596*64,right *% 64);
+    p = |pen|::line_to(@mutable edges[..],p,596*64,568*64);
+    p = |pen|::line_to(@mutable edges[..],p,56*64,568*64);
+    p = |pen|::close(@mutable edges[..],p);
+    let n: u64 = p.count;
+    transition {
+        n <= 512u64 -> |draw|::fill(dst,s,@edges[..n],false,ink,@mutable scratch[..]),
+        _ -> false
+    }
+}
+
+machine landscape(dst: @mutable [u8], s: |draw|::Surface, palette: u32) -> bool8 terminates? {
+    let sun: u32 = match palette { 1u32 -> BLUE, 2u32 -> GREEN, _ -> RED };
+    let sky: u32 = match palette { 1u32 -> 0xd3dcefffu32, 2u32 -> 0xd7e6cdffu32, _ -> 0xf5d5a9ffu32 };
+    let far: u32 = match palette { 1u32 -> 0x9baef2ffu32, 2u32 -> 0x9bc5a3ffu32, _ -> 0xf59a64ffu32 };
+    let near: u32 = match palette { 1u32 -> 0x2d397fffu32, 2u32 -> 0x205952ffu32, _ -> 0x8a3228ffu32 };
+    |draw|::rect(dst,s,56,326,540,242,0,sky)
+        && |draw|::rect(dst,s,373,344,146,146,73,sun)
+        && ridge(dst,s,433,453,337,407,478,361,388,far)
+        && ridge(dst,s,385,363,488,462,435,390,430,sun)
+        && ridge(dst,s,488,411,447,491,538,423,444,near)
+        && ridge(dst,s,493,548,482,521,562,490,467,INK)
+}
+
+machine border(p: @mutable |painter|::Painter, s: |draw|::Surface, r: |ui|::Response, fill: u32) -> bool8 terminates? {
+    let color: u32 = match { r.focused -> GOLD, r.hovered -> MUTED, _ -> 0x52545cffu32 };
+    let b: |ui|::Rect = r.rect;
+    let a: |ui|::Rect = |ui|::inset(b,1,1);
+    |painter|::fill(p,|painter|::clip(s,r.visible),b,7,color)
+        && |painter|::fill(p,|painter|::clip(s,r.visible),a,6,fill)
+}
+
+machine swatch(p: @mutable |painter|::Painter, s: |draw|::Surface, r: |ui|::Response, ink: u32, selected: bool8) -> bool8 terminates? {
+    let edge: u32 = match { r.focused -> GOLD, selected -> WHITE, r.hovered -> MUTED, _ -> PANEL };
+    let b: |ui|::Rect = r.rect;
+    let a: |ui|::Rect = |ui|::inset(b,4,4);
+    let mid: |ui|::Rect = |ui|::inset(b,2,2);
+    |painter|::fill(p,|painter|::clip(s,r.visible),b,9,edge)
+        && |painter|::fill(p,|painter|::clip(s,r.visible),mid,7,PANEL)
+        && |painter|::fill(p,|painter|::clip(s,r.visible),a,5,ink)
+}
+
+machine inspector(p: @mutable |painter|::Painter, s: |draw|::Surface, title: @[u8], v: @View) -> bool8 terminates? {
+    let line: |draw|::Surface = |painter|::clip(|painter|::clip(s,v.title.visible),|ui|::inset(v.title.rect,11,1));
+    let left: i32 = match v.cursor < v.anchor { true -> v.cursor, false -> v.anchor };
+    let right: i32 = match v.cursor > v.anchor { true -> v.cursor, false -> v.anchor };
+    let length: i32 = (v.size -% 32) *% 2;
+    let thumb: u32 = match v.slider.hovered || v.slider.focused { true -> WHITE, false -> GOLD };
+    let toggle: u32 = match { v.show -> GOLD, v.guides.focused || v.guides.hovered -> MUTED, _ -> 0x51535bffu32 };
+    let dot: i32 = match v.show { true -> 903, false -> 884 };
+    let size: u64 = |cv|::narrow_i32_to_u64_saturating(v.size);
+    let digits: [u8; 6] = [(48u64+(size/100u64)%10u64) as u8,(48u64+(size/10u64)%10u64) as u8,
+        (48u64+size%10u64) as u8,32u8,112u8,120u8];
+    let start: u64 = match size >= 100u64 { true -> 0u64, false -> 1u64 };
+    |draw|::rect(p.pixels,s,652,64,308,560,0,PANEL)
+        && |painter|::text(p,s,"Composition",678,120,23u64,WHITE)
+        && |painter|::text(p,s,"Title",678,165,15u64,MUTED)
+        && border(p,s,v.title,0x18191dffu32)
+        && (!v.title.focused || |draw|::rect(p.pixels,line,left,188,right -% left,24,0,0x735331ffu32))
+        && |painter|::text(p,line,title,v.offset,206,18u64,WHITE)
+        && (!v.title.focused || |draw|::rect(p.pixels,line,v.cursor,188,2,24,0,GOLD))
+        && |painter|::text(p,s,"Type size",678,268,15u64,MUTED)
+        && start <= 6u64 && |painter|::text(p,s,@digits[start..],871,268,15u64,WHITE)
+        && |draw|::rect(p.pixels,s,687,297,232,4,2,0x565960ffu32)
+        && |draw|::rect(p.pixels,s,687,297,length,4,2,GOLD)
+        && |draw|::rect(p.pixels,s,678 +% length,290,18,18,9,thumb)
+        && |draw|::rect(p.pixels,s,678,337,250,1,0,RULE)
+        && |painter|::text(p,s,"Palette",678,372,15u64,MUTED)
+        && swatch(p,s,v.red,RED,v.palette == 0u32)
+        && swatch(p,s,v.blue,BLUE,v.palette == 1u32)
+        && swatch(p,s,v.green,GREEN,v.palette == 2u32)
+        && |draw|::rect(p.pixels,s,678,461,250,1,0,RULE)
+        && |painter|::text(p,s,"Show guides",678,512,16u64,WHITE)
+        && |draw|::rect(p.pixels,s,880,492,48,28,14,toggle)
+        && |draw|::rect(p.pixels,s,dot,496,20,20,10,INK)
+}
+
+public machine render(dst: @mutable [u8], data: @[u8], f: |font|::Face, title: @[u8], v: @View) -> bool8 terminates? {
+    mutable glyphs: [|layout|::Glyph; 96];
+    mutable points: [|outline|::Point; 1024];
+    mutable edges: [|path|::Edge; 2048];
+    mutable scratch: [i32; 4096];
+    mutable context: |painter|::Painter = |painter|::Painter {
+        pixels: dst, font_bytes: data, face: f, glyphs: @mutable glyphs[..],
+        points: @mutable points[..], edges: @mutable edges[..], scratch: @mutable scratch[..]
+    };
+    compose(@mutable context,title,v)
+}
+
+machine compose(p: @mutable |painter|::Painter, title: @[u8], v: @View) -> bool8 terminates? {
+    let s: |draw|::Surface = |draw|::surface(960u64,624u64,3840u64);
+    let size: u64 = |cv|::narrow_i32_to_u64_saturating(v.size);
+    let card: |draw|::Surface = |draw|::clip(s,28,92,596,504);
+    let reset: u32 = match v.reset.hovered || v.reset.pressed { true -> RULE, false -> PANEL };
+    let guide: u32 = 0x2660ffc0u32;
+    |draw|::rect(p.pixels,s,0,0,960,624,0,0x15161affu32)
+        && |draw|::rect(p.pixels,s,0,0,960,63,0,PANEL)
+        && |draw|::rect(p.pixels,s,0,63,960,1,0,RULE)
+        && |draw|::rect(p.pixels,s,28,20,6,24,3,GOLD)
+        && |draw|::rect(p.pixels,s,37,23,6,18,3,GOLD)
+        && |draw|::rect(p.pixels,s,46,20,6,24,3,GOLD)
+        && |painter|::text(p,s,"Manuscript",67,39,20u64,WHITE)
+        && |draw|::rect(p.pixels,s,202,21,1,22,0,0x55575effu32)
+        && |painter|::text(p,s,"Type specimen",224,38,16u64,MUTED)
+        && border(p,s,v.reset,reset)
+        && |painter|::centered(p,s,v.reset.rect,"Reset",15u64,WHITE)
+        && |draw|::rect(p.pixels,card,28,92,596,504,3,PAPER)
+        && |painter|::text(p,card,"T Y P E   S T U D Y",56,135,14u64,INK)
+        && |painter|::text(p,card,"N°  01",550,135,14u64,INK)
+        && |draw|::rect(p.pixels,card,56,152,540,1,0,INK)
+        && |painter|::text(p,|draw|::clip(card,46,155,554,171),title,46,288,size,INK)
+        && landscape(p.pixels,card,v.palette)
+        && (!v.show || (|draw|::rect(p.pixels,card,56,92,1,504,0,guide)
+            && |draw|::rect(p.pixels,card,595,92,1,504,0,guide)
+            && |draw|::rect(p.pixels,card,28,288,596,1,0,guide)
+            && |draw|::rect(p.pixels,card,28,326,596,1,0,guide)))
+        && inspector(p,s,title,v)
+}

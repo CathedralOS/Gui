@@ -1,0 +1,414 @@
+// Integer, half-open device rectangles. Use wide intermediates when deriving
+// extents or processing drags that travel beyond the viewport.
+use {omega}/language/core/numeric/numeric_conversion.omg as cv;
+
+public data Rect [copy] {
+    x: i32;
+    y: i32;
+    w: i32;
+    h: i32;
+}
+
+machine maximum(a: i32, b: i32) -> i32 {
+    transition a > b { true -> a, false -> b }
+}
+
+machine minimum(a: i32, b: i32) -> i32 {
+    transition a < b { true -> a, false -> b }
+}
+
+machine add(a: i32, b: i32) -> i32 {
+    |cv|::narrow_i64_to_i32_saturating((a as i64) + (b as i64))
+}
+
+machine sub(a: i32, b: i32) -> i32 {
+    |cv|::narrow_i64_to_i32_saturating((a as i64) - (b as i64))
+}
+
+public machine rect(x: i32, y: i32, w: i32, h: i32) -> Rect {
+    Rect { x: x, y: y, w: maximum(0, w), h: maximum(0, h) }
+}
+
+public machine right(area: Rect) -> i32 {
+    add(area.x, area.w)
+}
+
+public machine bottom(area: Rect) -> i32 {
+    add(area.y, area.h)
+}
+
+public machine contains(area: Rect, x: i32, y: i32) -> bool8 {
+    x >= area.x && y >= area.y && x < right(area) && y < bottom(area)
+}
+
+public machine intersect(a: Rect, b: Rect) -> Rect {
+    let x: i32 = maximum(a.x, b.x);
+    let y: i32 = maximum(a.y, b.y);
+    rect(x, y, sub(minimum(right(a), right(b)), x), sub(minimum(bottom(a), bottom(b)), y))
+}
+
+public machine inset(area: Rect, dx: i32, dy: i32) -> Rect {
+    let x: i32 = add(area.x, dx);
+    let y: i32 = add(area.y, dy);
+    rect(x, y, sub(sub(right(area), x), dx), sub(sub(bottom(area), y), dy))
+}
+
+// A child owns its own cursor. Returning from a child cannot leak a clip
+// or direction into the parent. Layout always preserves full content bounds.
+public data Layout [copy] {
+    bounds: Rect;
+    clip: Rect;
+    row: bool8;
+    gap: i32;
+    cursor: i32;
+}
+
+public machine horizontal(area: Rect, gap: i32) -> Layout {
+    Layout { bounds: area, clip: area, row: true, gap: gap, cursor: area.x }
+}
+
+public machine vertical(area: Rect, gap: i32) -> Layout {
+    Layout { bounds: area, clip: area, row: false, gap: gap, cursor: area.y }
+}
+
+public machine child(parent: @Layout, area: Rect, row: bool8, gap: i32) -> Layout {
+    let cursor: i32 = match row { true -> area.x, false -> area.y };
+    Layout { bounds: area, clip: intersect(parent.clip, area), row: row, gap: gap, cursor: cursor }
+}
+
+public machine remaining(layout: @Layout) -> Rect {
+    let area: Rect = layout.bounds;
+    let w: i32 = sub(right(area), layout.cursor);
+    let h: i32 = sub(bottom(area), layout.cursor);
+    transition layout.row {
+        true -> rect(layout.cursor, area.y, w, area.h),
+        false -> rect(area.x, layout.cursor, area.w, h)
+    }
+}
+
+public machine allocate(layout: @mutable Layout, w: i32, h: i32) -> Rect {
+    let space: Rect = remaining(layout);
+    let area: Rect = rect(space.x, space.y, w, h);
+    let end: i32 = match layout.row { true -> right(area), false -> bottom(area) };
+    layout.cursor = add(end, layout.gap);
+    area
+}
+
+public machine take(layout: @mutable Layout, length: i32) -> Rect {
+    let w: i32 = match layout.row { true -> length, false -> layout.bounds.w };
+    let h: i32 = match layout.row { true -> layout.bounds.h, false -> length };
+    allocate(layout, w, h)
+}
+
+public data Rows [copy] {
+    first: u64;
+    end: u64;
+    y: i32;
+}
+
+// Offset is in pixels. Keep the first row's partially hidden top, and
+// avoid multiplying potentially huge row counts by the row height.
+public machine visible_rows(total: u64, row_h: i32, offset: i32, height: i32) -> Rows {
+    let start: u64 = |cv|::narrow_i32_to_u64_saturating(offset);
+    let h: u64 = |cv|::narrow_i32_to_u64_saturating(height);
+    let step: u64 = |cv|::narrow_i32_to_u64_saturating(row_h);
+    let rows: Rows = match step > 0u64 && h > 0u64 && start <= 2147483647u64 && h <= 2147483647u64 && step <= 2147483647u64 {
+        true -> {
+            let first: u64 = start / step;
+            let end: u64 = (start + h + step - 1u64) / step;
+            let y: i32 = sub(0, |cv|::narrow_u64_to_i32_saturating(start % step));
+            match first < total {
+                true -> Rows { first: first, end: match end < total { true -> end, false -> total }, y: y },
+                false -> Rows { first: total, end: total, y: 0 }
+            }
+        },
+        false -> Rows { .. }
+    };
+    rows
+}
+
+// Registration order is back to front. The last nonzero sense under the
+// pointer wins. Zero registers a disabled control that lets input pass.
+public const HOVER: u32 = 1u32;
+public const CLICK: u32 = 2u32;
+public const DRAG: u32 = 4u32;
+public const FOCUS: u32 = 8u32;
+
+public data Input [copy] {
+    x: i32;
+    y: i32;
+    down: bool8;
+    tab: bool8;
+    shift: bool8;
+    activate: bool8;
+    cancel: bool8;
+}
+
+// Put a zero-initialized Slot beside each interactive object's own state.
+// The rank is a transient routing position within a single input sample.
+// Moving the slot with its object preserves ownership across reordering.
+public data Slot {
+    tick: u64;
+    rank: u64;
+    area: Rect;
+    visible: Rect;
+    sense: u32;
+    was_focused: bool8;
+    was_pressed: bool8;
+}
+
+public data Response [copy] {
+    rect: Rect;
+    visible: Rect;
+    inside: bool8;
+    hovered: bool8;
+    pressed: bool8;
+    clicked: bool8;
+    released: bool8;
+    dragged: bool8;
+    drag_started: bool8;
+    drag_stopped: bool8;
+    focused: bool8;
+    gained_focus: bool8;
+    lost_focus: bool8;
+    cancelled: bool8;
+    changed: bool8;
+    dx: i32;
+    dy: i32;
+}
+
+public data Ui {
+    input: Input;
+    tick: u64;
+    count: u64;
+    resolved: bool8;
+    previous_down: bool8;
+    previous_capture: u64;
+    previous_focus: u64;
+    first_tab: u64;
+    last_tab: u64;
+    next_tab: u64;
+    prev_tab: u64;
+    hit: u64;
+    hit_sense: u32;
+    focus: u64;
+    capture: u64;
+    owner_sense: u32;
+    start_x: i32;
+    start_y: i32;
+    dragging: bool8;
+    started: bool8;
+    released: u64;
+    clicked: u64;
+    dx: i32;
+    dy: i32;
+}
+
+public machine begin(ui: @mutable Ui, input: Input) {
+    let last: Input = ui.input;
+    let tick: u64 = ui.tick +% 1u64;
+    ui.tick = tick;
+    ui.previous_down = last.down;
+    ui.input = input;
+    ui.count = 0u64;
+    ui.resolved = false;
+    ui.previous_focus = ui.focus;
+    ui.previous_capture = ui.capture;
+    ui.focus = 0u64;
+    ui.capture = 0u64;
+    ui.hit = 0u64;
+    ui.hit_sense = 0u32;
+    ui.first_tab = 0u64;
+    ui.last_tab = 0u64;
+    ui.next_tab = 0u64;
+    ui.prev_tab = 0u64;
+    ui.started = false;
+    ui.released = 0u64;
+    ui.clicked = 0u64;
+    ui.dx = 0;
+    ui.dy = 0;
+}
+
+machine tab_stop(ui: @mutable Ui, rank: u64, focused: bool8) {
+    match ui.first_tab == 0u64 { true -> { ui.first_tab = rank; }, false -> {} };
+    match {
+        focused -> {
+            ui.prev_tab = ui.last_tab;
+            ui.focus = rank;
+        },
+        ui.focus != 0u64 && ui.next_tab == 0u64 -> { ui.next_tab = rank; },
+        _ -> {}
+    };
+    ui.last_tab = rank;
+}
+
+public machine register(ui: @mutable Ui, slot: @mutable Slot, area: Rect, clip: Rect, sense: u32) {
+    match !ui.resolved && (slot.tick != ui.tick || slot.rank == 0u64) {
+        true -> {
+            let prior: bool8 = slot.rank != 0u64 && (slot.tick +% 1u64) == ui.tick;
+            let focused: bool8 = prior && ui.previous_focus == slot.rank;
+            let captured: bool8 = prior && ui.previous_capture == slot.rank;
+            let rank: u64 = ui.count +% 1u64;
+            let visible: Rect = intersect(clip, area);
+            ui.count = rank;
+            slot.tick = ui.tick;
+            slot.rank = rank;
+            slot.area = area;
+            slot.visible = visible;
+            slot.sense = sense;
+            slot.was_focused = focused;
+            slot.was_pressed = captured;
+            match sense != 0u32 && contains(visible, ui.input.x, ui.input.y) {
+                true -> {
+                    ui.hit = rank;
+                    ui.hit_sense = sense;
+                },
+                false -> {}
+            };
+            match (sense & FOCUS) != 0u32 && visible.w > 0 && visible.h > 0 {
+                true -> tab_stop(ui, rank, focused),
+                false -> {}
+            };
+            // A press cannot acquire a new action while held. Losing DRAG
+            // during a drag cancels it even if the object remains clickable.
+            let accepted: u32 = ui.owner_sense & sense & (CLICK | DRAG);
+            let valid: bool8 = accepted != 0u32 && (!ui.dragging || (accepted & DRAG) != 0u32);
+            match captured && visible.w > 0 && visible.h > 0 && valid {
+                true -> {
+                    ui.capture = rank;
+                    ui.owner_sense = accepted;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+}
+
+machine press(ui: @mutable Ui) {
+    ui.start_x = ui.input.x;
+    ui.start_y = ui.input.y;
+    ui.dragging = false;
+    ui.focus = match (ui.hit_sense & FOCUS) != 0u32 { true -> ui.hit, false -> 0u64 };
+    match (ui.hit_sense & (CLICK | DRAG)) != 0u32 {
+        true -> {
+            ui.capture = ui.hit;
+            ui.owner_sense = ui.hit_sense;
+        },
+        false -> {}
+    };
+}
+
+machine track(ui: @mutable Ui) {
+    let dx: i32 = sub(ui.input.x, ui.start_x);
+    let dy: i32 = sub(ui.input.y, ui.start_y);
+    let beyond: bool8 = dx >= 3 || dx <= -3 || dy >= 3 || dy <= -3;
+    ui.dx = dx;
+    ui.dy = dy;
+    match !ui.dragging && (ui.owner_sense & DRAG) != 0u32 && beyond {
+        true -> {
+            ui.dragging = true;
+            ui.started = true;
+        },
+        false -> {}
+    };
+    match !ui.input.down {
+        true -> {
+            ui.released = ui.capture;
+            match !ui.dragging && ui.hit == ui.capture && (ui.owner_sense & CLICK) != 0u32 {
+                true -> { ui.clicked = ui.capture; },
+                false -> {}
+            };
+            ui.capture = 0u64;
+        },
+        false -> {}
+    };
+}
+
+machine keys(ui: @mutable Ui) {
+    match {
+        ui.input.shift && ui.input.tab -> { ui.focus = match ui.prev_tab != 0u64 {
+            true -> ui.prev_tab, false -> ui.last_tab
+        }; },
+        ui.input.tab -> { ui.focus = match ui.next_tab != 0u64 {
+            true -> ui.next_tab, false -> ui.first_tab
+        }; },
+        ui.input.activate -> { ui.clicked = ui.focus; },
+        _ -> {}
+    };
+}
+
+public machine resolve(ui: @mutable Ui) {
+    match !ui.resolved {
+        true -> {
+            ui.resolved = true;
+            match {
+                ui.input.cancel -> {
+                    ui.capture = 0u64;
+                    ui.focus = 0u64;
+                    ui.dragging = false;
+                },
+                ui.input.down && !ui.previous_down -> press(ui),
+                ui.capture != 0u64 -> track(ui),
+                !ui.input.down -> keys(ui),
+                _ -> {}
+            };
+            match ui.capture == 0u64 && ui.released == 0u64 {
+                true -> {
+                    ui.dragging = false;
+                    ui.owner_sense = 0u32;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+}
+
+public machine response(ui: @Ui, slot: @Slot) -> Response {
+    let active: bool8 = ui.resolved && slot.tick == ui.tick && slot.rank != 0u64;
+    let captured: bool8 = ui.capture == slot.rank;
+    let released: bool8 = ui.released == slot.rank;
+    let focused: bool8 = ui.focus == slot.rank;
+    // An omitted item can still be queried for one sample so its owner
+    // can abandon a pending operation, e.g. when a list row scrolls away.
+    let omitted: bool8 = ui.resolved && slot.rank != 0u64 && (slot.tick +% 1u64) == ui.tick;
+    let result: Response = match active {
+        false -> Response {
+            cancelled: omitted && ui.previous_capture == slot.rank,
+            lost_focus: omitted && ui.previous_focus == slot.rank,
+            ..
+        },
+        true -> Response {
+            rect: slot.area,
+            visible: slot.visible,
+            inside: contains(slot.visible, ui.input.x, ui.input.y),
+            hovered: ui.hit == slot.rank && (captured || ui.capture == 0u64),
+            pressed: captured,
+            clicked: ui.clicked == slot.rank && (slot.sense & CLICK) != 0u32,
+            released: released,
+            dragged: captured && ui.dragging,
+            drag_started: (captured || released) && ui.started,
+            drag_stopped: released && ui.dragging,
+            focused: focused,
+            gained_focus: focused && !slot.was_focused,
+            lost_focus: !focused && slot.was_focused,
+            cancelled: slot.was_pressed && !captured && !released,
+            changed: false,
+            dx: match captured || released { true -> ui.dx, false -> 0 },
+            dy: match captured || released { true -> ui.dy, false -> 0 }
+        }
+    };
+    result
+}
+
+// Use when recycling a visible row for a different model object. Moving
+// the original Slot with an object is preferable and preserves focus.
+public machine recycle(slot: @mutable Slot) {
+    slot.rank = 0u64;
+    slot.tick = 0u64;
+}
+
+public machine mark_changed(response: @mutable Response) {
+    response.changed = true;
+}

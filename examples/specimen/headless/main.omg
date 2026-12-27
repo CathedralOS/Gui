@@ -1,0 +1,52 @@
+use {specimen}/scene.omg;
+use {system}/filesystem/filesystem.omg;
+use {system}/console/console.omg;
+use {omega}/language/core/authority/process_authority.omg as streams;
+use {omega}/language/core/process/process_exit.omg as process;
+
+machine send(frame: @[u8]) -> bool8
+reaches |streams|::StandardOutput {
+    let ok: bool8 = match |console|::Console::write_stdout_bytes(frame) {
+        |filesystem|::IoResult::Error { kind as _ } -> false,
+        |filesystem|::IoResult::Ok { count } -> count == frame.length
+    };
+    ok
+}
+
+// The replay exercises the actual scene and interaction code used by the window.
+machine main() terminates? blocks?
+reaches |streams|::StandardInput + |streams|::StandardOutput + |process|::ProcessExit {
+    mutable font: [u8; 2097152];
+    mutable pixels: [u8; 2396160];
+    mutable state: |scene|::State;
+    let size: u64 = blocks? read(@mutable font[..], 0u64);
+    let ok: bool8 = match size > 0u64 && size <= 2097152u64 {
+        true -> {
+            let bytes: @[u8] = @font[..size];
+            |scene|::init(@mutable state);
+            |scene|::frame(@mutable state, bytes, @mutable pixels[..], |scene|::Event { .. })
+                && send(@pixels[..])
+                && |scene|::exercise(@mutable state, bytes, @mutable pixels[..])
+                && send(@pixels[..])
+        },
+        false -> false
+    };
+    match !ok { true -> |process|::ProcessExit::exit_process(2), false -> {} };
+}
+
+// Font input is bounded by the example host. The libraries borrow arbitrary slices.
+machine read(buf: @mutable [u8], at: u64) -> u64
+terminates? blocks? reaches |streams|::StandardInput {
+    let got: u64 = match at < buf.length {
+        true -> match blocks? |console|::Console::read_stdin_bytes(@mutable buf[at..]) {
+            |filesystem|::IoResult::Error { kind as _ } -> 18446744073709551615u64,
+            |filesystem|::IoResult::Ok { count } -> count
+        },
+        false -> 18446744073709551615u64
+    };
+    transition {
+        got == 0u64 -> at,
+        at < buf.length && got <= buf.length-at -> blocks? read(buf,at+got),
+        _ -> 0u64
+    }
+}

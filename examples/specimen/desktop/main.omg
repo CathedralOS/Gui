@@ -1,0 +1,122 @@
+use {window}/window.omg as api;
+use {omega}/language/core/authority/filesystem_authority.omg as fs;
+use {omega}/language/core/authority/native_execution_authority.omg as native_exec;
+use {omega}/language/core/authority/presentation_authority.omg as presentation;
+use {omega}/language/core/authority/process_authority.omg as streams;
+use {omega}/language/core/process/process_exit.omg as process;
+use {omega}/language/core/authority/time_authority.omg as time;
+use {omega}/language/core/memory/unsafe.omg;
+use {specimen}/scene.omg;
+use {window}/input.omg;
+use {system}/filesystem/filesystem.omg;
+use {system}/console/console.omg;
+
+// Floor the native subpixel coordinate. Outside the canvas only the direction
+// matters for dragging beyond the last pixel.
+machine coordinate(v: f64, low: i32, high: i32) -> i32 terminates? {
+    let mid: i32 = (low +% high) / 2;
+    transition {
+        high <= low +% 1 -> low,
+        v < (mid as f64) -> coordinate(v, low, mid),
+        _ -> coordinate(v, mid, high)
+    }
+}
+
+machine translate(e: @|api|::Event, prev: |scene|::Event) -> |scene|::Event terminates? {
+    let button: bool8 = e.kind == |input|::BUTTON && e.input.button == |input|::LEFT;
+    let pointer: bool8 = button || e.kind == |input|::MOTION;
+    let lost: bool8 = e.kind == |input|::CANCEL || e.kind == |input|::CAPTURE_LOST
+        || (e.kind == |input|::FOCUS && !e.input.focused);
+    let press: bool8 = e.kind == |input|::KEY && e.input.pressed;
+    let x: i32 = match pointer { true -> coordinate(e.input.horizontal,-1,961), false -> prev.x };
+    let y: i32 = match pointer { true -> coordinate(e.input.vertical,-1,625), false -> prev.y };
+    let down: bool8 = match button { true -> e.input.pressed, false -> prev.down && !lost };
+    let key: u32 = match press { true -> e.input.physical, false -> 0u32 };
+    let text: u32 = match e.kind == |input|::TEXT { true -> e.input.scalar, false -> 0u32 };
+    |scene|::Event { x: x, y: y, down: down, pressed: button && down, key: key, text: text,
+        shift: (e.input.modifiers & |input|::SHIFT) != 0u32, cancel: lost || key == 41u32 }
+}
+
+// WindowHost takes packed RGB words. Only the presenter knows this format.
+machine pack(bytes: @[u8], words: @mutable [u32], i: u64) terminates? {
+    let k: u64 = i *% 4u64;
+    let green: u64 = k +% 1u64;
+    let blue: u64 = k +% 2u64;
+    let more: bool8 = i < words.length && k < bytes.length && green < bytes.length && blue < bytes.length;
+    match i < words.length && k < bytes.length && green < bytes.length && blue < bytes.length {
+        true -> {
+            words[i] = ((bytes[k] as u32) << 16u32) | ((bytes[green] as u32) << 8u32) | (bytes[blue] as u32);
+        },
+        false -> {}
+    };
+    transition { more -> pack(bytes,words,i +% 1u64), _ -> {} }
+}
+
+machine run(w: @mutable |api|::Window, state: @mutable |scene|::State, font: @[u8],
+    pixels: @mutable [u8], display: @mutable [u32], prev: |scene|::Event) -> bool8
+    reaches |native_exec|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |presentation|::WindowManagement + |presentation|::SurfacePresentation + |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation + |time|::ClockObservation + |time|::ExecutionDelay + |fs|::FilesystemContentRead + |fs|::FilesystemContentWrite + |fs|::FilesystemMetadataQuery + |fs|::FilesystemMetadataMutation + |fs|::DirectoryEnumeration + |fs|::FilesystemNamespaceMutation + |streams|::StandardInput + |streams|::StandardOutput + |streams|::ProcessArguments + |process|::ProcessExit
+    terminates? blocks? {
+    mutable e: |api|::Event;
+    let got: bool8 = |api|::WindowHost::poll(w,@mutable e);
+    let done: bool8 = got && (e.kind == |api|::CLOSE_REQUESTED || e.kind == |api|::DISCONNECTED);
+    let next: |scene|::Event = translate(@e,prev);
+    let ok: bool8 = match got {
+        false -> blocks? |api|::WindowHost::wait(w),
+        true -> match !done && |scene|::frame(state,font,pixels,next) {
+            true -> {
+                pack(pixels,display,0u64);
+                |api|::WindowHost::present(w,@display[..])
+            },
+            false -> false
+        }
+    };
+    transition {
+        done -> true,
+        !ok -> false,
+        _ -> blocks? run(w,state,font,pixels,display,next)
+    }
+}
+
+public machine main()
+    reaches |native_exec|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |presentation|::WindowManagement + |presentation|::SurfacePresentation + |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation + |time|::ClockObservation + |time|::ExecutionDelay + |fs|::FilesystemContentRead + |fs|::FilesystemContentWrite + |fs|::FilesystemMetadataQuery + |fs|::FilesystemMetadataMutation + |fs|::DirectoryEnumeration + |fs|::FilesystemNamespaceMutation + |streams|::StandardInput + |streams|::StandardOutput + |streams|::ProcessArguments + |process|::ProcessExit
+    terminates? blocks? {
+    mutable w: |api|::Window;
+    mutable pixels: [u8; 2396160];
+    mutable words: [u32; 599040];
+    mutable font: [u8; 2097152];
+    mutable state: |scene|::State;
+    let size: u64 = blocks? read(@mutable font[..],0u64);
+    |scene|::init(@mutable state);
+    let bounds: |api|::WindowBounds = |api|::WindowBounds { left: 48, top: 48, width: 960, height: 624 };
+    w.minimum_width = 960;
+    w.minimum_height = 624;
+    let ok: bool8 = match size > 0u64 && size <= 2097152u64 && |scene|::frame(@mutable state,@font[..size],@mutable pixels[..],|scene|::Event { .. })
+        && |api|::WindowHost::open_hidden(@mutable w, "Manuscript", bounds) {
+        true -> {
+            pack(@pixels[..],@mutable words[..],0u64);
+            let ran: bool8 = |api|::WindowHost::show(@mutable w) && |api|::WindowHost::present(@mutable w,@words[..])
+                && blocks? run(@mutable w,@mutable state,@font[..size],@mutable pixels[..],@mutable words[..],|scene|::Event { .. });
+            |api|::WindowHost::close(@mutable w);
+            ran
+        },
+        false -> false
+    };
+    match !ok { true -> |process|::ProcessExit::exit_process(2), false -> {} };
+}
+
+// Font input is bounded by the example host. The libraries borrow arbitrary slices.
+machine read(buf: @mutable [u8], at: u64) -> u64
+terminates? blocks? reaches |streams|::StandardInput {
+    let got: u64 = match at < buf.length {
+        true -> match blocks? |console|::Console::read_stdin_bytes(@mutable buf[at..]) {
+            |filesystem|::IoResult::Error { kind as _ } -> 18446744073709551615u64,
+            |filesystem|::IoResult::Ok { count } -> count
+        },
+        false -> 18446744073709551615u64
+    };
+    transition {
+        got == 0u64 -> at,
+        at < buf.length && got <= buf.length-at -> blocks? read(buf,at+got),
+        _ -> 0u64
+    }
+}
