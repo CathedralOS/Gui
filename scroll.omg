@@ -1,0 +1,68 @@
+// Wheel deltas are signed device pixels. Pass the remaining delta from
+// the inner viewport to its parent so scrolling chains naturally.
+use ui.omg as ui;
+use {omega}/language/core/numeric/numeric_conversion.omg as cv;
+
+public data Scroll [copy] {
+    offset: u64;
+}
+
+public data View [copy] {
+    rows: |ui|::Rows;
+    remaining: i32;
+    changed: bool8;
+}
+
+machine visible(total: u64, row_h: i32, step: u64, height: i32, offset: u64) -> |ui|::Rows
+requires step > 0u64 && step <= 2147483647u64 {
+    let first: u64 = offset / step;
+    let within: i32 = |cv|::narrow_u64_to_i32_saturating(offset % step);
+    let rows: |ui|::Rows = match first < total {
+        true -> {
+            let part: |ui|::Rows = |ui|::visible_rows(total - first, row_h, within, height);
+            let end: u64 = match part.end < total - first {
+                true -> first +| part.end,
+                false -> total
+            };
+            |ui|::Rows { first: first, end: end, y: part.y }
+        },
+        false -> |ui|::Rows { first: total, end: total, y: 0 }
+    };
+    rows
+}
+
+// Re-clamp after the model shrinks before applying a wheel event. The
+// resulting range refers to the original list and takes constant work.
+public machine rows(state: @mutable Scroll, total: u64, row_h: i32, height: i32, delta: i32) -> View {
+    let step: u64 = |cv|::narrow_i32_to_u64_saturating(row_h);
+    let window: u64 = |cv|::narrow_i32_to_u64_saturating(height);
+    let result: View = match step > 0u64 && step <= 2147483647u64 && window > 0u64 {
+        false -> View { remaining: delta, .. },
+        true -> {
+            let extent: u64 = total *| step;
+            let limit: u64 = extent -| window;
+            let previous: u64 = state.offset;
+            let old: u64 = match previous < limit { true -> previous, false -> limit };
+            let target: u64 = match delta < 0 {
+                true -> old -| |cv|::narrow_i64_to_u64_saturating(0i64 - (delta as i64)),
+                false -> old +| |cv|::narrow_i32_to_u64_saturating(delta)
+            };
+            let next: u64 = match target < limit { true -> target, false -> limit };
+            let moved: u64 = match next >= old { true -> next - old, false -> old - next };
+            let left: i32 = match moved <= 2147483648u64 {
+                true -> match delta < 0 {
+                    true -> |cv|::narrow_i64_to_i32_saturating((delta as i64) + (moved as i64)),
+                    false -> |cv|::narrow_i64_to_i32_saturating((delta as i64) - (moved as i64))
+                },
+                false -> 0
+            };
+            state.offset = next;
+            View {
+                rows: visible(total, row_h, step, height, next),
+                remaining: left,
+                changed: previous != next
+            }
+        }
+    };
+    result
+}

@@ -1,0 +1,112 @@
+// One track describes a child layout. Reserve its fixed size along the
+// parent's axis, then use its weight to share any free pixels.
+use ui.omg as ui;
+use {omega}/language/core/numeric/numeric_conversion.omg as cv;
+
+public data Track [copy] {
+    fixed: i32;
+    weight: u32;
+    row: bool8;
+    gap: i32;
+}
+
+data Totals [copy] {
+    fixed: u64;
+    weight: u64;
+}
+
+machine totals(tracks: @[Track], pos: u64, sum: Totals) -> Totals terminates? {
+    let next: Totals = match pos < tracks.length {
+        true -> {
+            let item: Track = tracks[pos];
+            let fixed: u64 = |cv|::narrow_i32_to_u64_saturating(item.fixed);
+            Totals { fixed: sum.fixed +| fixed, weight: sum.weight +| (item.weight as u64) }
+        },
+        false -> sum
+    };
+    transition pos < tracks.length {
+        true -> totals(tracks, pos + 1u64, next),
+        false -> sum
+    }
+}
+
+data Plan [copy] {
+    pool: u64;
+    divisor: u64;
+    shrink: bool8;
+}
+
+data Share [copy] {
+    pixels: u64;
+    carry: u64;
+}
+
+// Carry the fractional remainder, starting at half the divisor for
+// nearest-pixel rounding. No single track needs to absorb all the error.
+machine allocate(plan: Plan, item: Track, carry: u64) -> Share {
+    let base: u64 = |cv|::narrow_i32_to_u64_saturating(item.fixed);
+    let part: u64 = match plan.shrink { true -> base, false -> item.weight as u64 };
+    let fixed: u64 = match plan.shrink { true -> 0u64, false -> base };
+    let raw: u64 = plan.pool *| part;
+    let divisor: u64 = plan.divisor;
+    let result: Share = match divisor > 0u64 {
+        true -> {
+            let whole: u64 = fixed +| (raw / divisor);
+            let fraction: u64 = raw % divisor;
+            let space: u64 = divisor -| carry;
+            match fraction >= space {
+                true -> Share { pixels: whole +| 1u64, carry: fraction -| space },
+                false -> Share { pixels: whole, carry: fraction +| carry }
+            }
+        },
+        false -> Share { pixels: fixed, .. }
+    };
+    result
+}
+
+machine arrange(layout: @mutable |ui|::Layout, tracks: @[Track], children: @mutable [|ui|::Layout],
+                plan: Plan, carry: u64, pos: u64) terminates? {
+    let next: u64 = match pos < tracks.length && pos < children.length {
+        true -> {
+            let item: Track = tracks[pos];
+            let share: Share = allocate(plan, item, carry);
+            let area: |ui|::Rect = |ui|::take(layout, |cv|::narrow_u64_to_i32_saturating(share.pixels));
+            children[pos] = |ui|::child(layout, area, item.row, item.gap);
+            share.carry
+        },
+        false -> 0u64
+    };
+    transition {
+        pos < tracks.length && pos < children.length -> arrange(layout, tracks, children, plan, next, pos + 1u64),
+        _ -> {}
+    }
+}
+
+// Consume only a copy of the remaining parent. Give up gaps before
+// shrinking bases proportionally. Leave extra space when all weights are zero.
+public machine split(parent: @|ui|::Layout, tracks: @[Track], children: @mutable [|ui|::Layout]) -> bool8
+terminates? {
+    let sum: Totals = totals(tracks, 0u64, Totals { .. });
+    let ok: bool8 = children.length >= tracks.length
+        && sum.fixed < 18446744073709551615u64 && sum.weight < 18446744073709551615u64;
+    match ok {
+        true -> {
+            let area: |ui|::Rect = |ui|::remaining(parent);
+            let axis: i32 = match parent.row { true -> area.w, false -> area.h };
+            let extent: u64 = |cv|::narrow_i32_to_u64_saturating(axis);
+            let free: u64 = extent -| sum.fixed;
+            let gaps: u64 = tracks.length -| 1u64;
+            let limit: u64 = match gaps > 0u64 { true -> free / gaps, false -> 0u64 };
+            let wanted: u64 = |cv|::narrow_i32_to_u64_saturating(parent.gap);
+            let gap: u64 = match wanted < limit { true -> wanted, false -> limit };
+            let plan: Plan = match sum.fixed > extent {
+                true -> Plan { pool: extent, divisor: sum.fixed, shrink: true },
+                false -> Plan { pool: free -| (gaps *| gap), divisor: sum.weight, shrink: false }
+            };
+            mutable layout: |ui|::Layout = |ui|::child(parent, area, parent.row, |cv|::narrow_u64_to_i32_saturating(gap));
+            arrange(@mutable layout, tracks, children, plan, plan.divisor / 2u64, 0u64);
+        },
+        false -> {}
+    };
+    ok
+}

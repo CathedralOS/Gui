@@ -1,0 +1,19 @@
+use {manuscript}/ui.omg as ui;
+use {omega}/language/core/process/process_exit.omg as exit;
+
+// Negative compile test. Copying a live Slot would let two objects claim
+// one ongoing drag after insertion or reordering.
+machine main() reaches |exit|::ProcessExit {
+    mutable ctx: |ui|::Ui;
+    mutable original: |ui|::Slot;
+    let area: |ui|::Rect = |ui|::rect(0, 0, 40, 40);
+    |ui|::begin(@mutable ctx, |ui|::Input { down: true, .. });
+    |ui|::register(@mutable ctx, @mutable original, area, area, |ui|::DRAG);
+    |ui|::resolve(@mutable ctx);
+    mutable copy: |ui|::Slot = original;
+    |ui|::begin(@mutable ctx, |ui|::Input { x: 32, down: true, .. });
+    |ui|::register(@mutable ctx, @mutable original, area, area, |ui|::DRAG);
+    |ui|::register(@mutable ctx, @mutable copy, area, area, |ui|::DRAG);
+    |ui|::resolve(@mutable ctx);
+    |exit|::ProcessExit::exit_process(0);
+}

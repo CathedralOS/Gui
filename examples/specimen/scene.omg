@@ -1,0 +1,175 @@
+// Application policy lives here. The library has no knowledge of the
+// appearance, keyboard shortcuts or values of these controls.
+use {manuscript}/ui.omg;
+use {scribe}/edit.omg;
+use {scribe}/layout.omg;
+use {scribe}/font.omg;
+use {omega}/language/core/numeric/numeric_conversion.omg as cv;
+use poster.omg;
+
+public data Event [copy] {
+    x: i32;
+    y: i32;
+    pressed: bool8;
+    down: bool8;
+    key: u32;
+    text: u32;
+    cancel: bool8;
+    shift: bool8;
+}
+
+public data State {
+    ui: |ui|::Ui;
+    title: |ui|::Slot;
+    slider: |ui|::Slot;
+    red: |ui|::Slot;
+    blue: |ui|::Slot;
+    green: |ui|::Slot;
+    guides: |ui|::Slot;
+    reset: |ui|::Slot;
+    text: [u8; 64];
+    edit: |edit|::State;
+    size: i32;
+    palette: u32;
+    show: bool8;
+    scroll: i32;
+}
+
+public machine init(s: @mutable State) terminates? {
+    s.edit = |edit|::State { .. };
+    _ = |edit|::replace(@mutable s.text[..],@mutable s.edit,"Folio");
+    s.size = 124;
+    s.palette = 0u32;
+    s.show = false;
+    s.scroll = 0;
+}
+
+machine controls(s: @mutable State, e: Event) -> |poster|::View {
+    let click: u32 = |ui|::CLICK | |ui|::FOCUS;
+    let input: |ui|::Input = |ui|::Input { x: e.x, y: e.y, down: e.down, shift: e.shift,
+        tab: e.key == 43u32, activate: e.key == 40u32, cancel: e.cancel };
+    |ui|::begin(@mutable s.ui,input);
+    mutable body: |ui|::Layout = |ui|::vertical(|ui|::rect(678,178,250,360),0);
+    let title: |ui|::Rect = |ui|::take(@mutable body,44);
+    _ = |ui|::take(@mutable body,60);
+    let slider: |ui|::Rect = |ui|::take(@mutable body,34);
+    _ = |ui|::take(@mutable body,71);
+    let colors: |ui|::Rect = |ui|::take(@mutable body,44);
+    mutable row: |ui|::Layout = |ui|::child(@body,colors,true,11);
+    _ = |ui|::take(@mutable body,54);
+    let guides: |ui|::Rect = |ui|::take(@mutable body,42);
+    let header: |ui|::Rect = |ui|::rect(0,0,960,64);
+    |ui|::register(@mutable s.ui,@mutable s.title,title,body.clip,click | |ui|::DRAG);
+    |ui|::register(@mutable s.ui,@mutable s.slider,slider,body.clip,click | |ui|::DRAG);
+    |ui|::register(@mutable s.ui,@mutable s.red,|ui|::take(@mutable row,76),colors,click);
+    |ui|::register(@mutable s.ui,@mutable s.blue,|ui|::take(@mutable row,76),colors,click);
+    |ui|::register(@mutable s.ui,@mutable s.green,|ui|::take(@mutable row,76),colors,click);
+    |ui|::register(@mutable s.ui,@mutable s.guides,guides,body.clip,click);
+    |ui|::register(@mutable s.ui,@mutable s.reset,|ui|::rect(844,15,84,34),header,click);
+    |ui|::resolve(@mutable s.ui);
+    |poster|::View {
+        title: |ui|::response(@s.ui,@s.title), slider: |ui|::response(@s.ui,@s.slider),
+        red: |ui|::response(@s.ui,@s.red), blue: |ui|::response(@s.ui,@s.blue),
+        green: |ui|::response(@s.ui,@s.green), guides: |ui|::response(@s.ui,@s.guides),
+        reset: |ui|::response(@s.ui,@s.reset), ..
+    }
+}
+
+machine limit(px: i32) -> i32 {
+    transition { px < 32 -> 32, px > 148 -> 148, _ -> px }
+}
+
+machine measure(s: @mutable State, data: @[u8], f: @|font|::Face, v: @mutable |poster|::View, e: Event) -> bool8 terminates? {
+    mutable glyphs: [|layout|::Glyph; 64];
+    let n: u64 = s.edit.length;
+    let run: |layout|::Line = match n <= 64u64 {
+        true -> |layout|::line(data,f,@s.text[..n],18u64,@mutable glyphs[..]),
+        false -> |layout|::Line { .. }
+    };
+    match run.ok && run.count <= 64u64 {
+        true -> {
+            let line: @[|layout|::Glyph] = @glyphs[..run.count];
+            match v.title.pressed {
+                true -> {
+                    let pos: u64 = |layout|::hit(line,((e.x as i64)-691+(s.scroll as i64))*64);
+                    s.edit.cursor = pos;
+                    match e.pressed && !e.shift { true -> { s.edit.anchor = pos; }, false -> {} };
+                },
+                false -> {}
+            };
+            let cursor: i32 = |cv|::narrow_i64_to_i32_saturating(|layout|::caret(line,s.edit.cursor)/64);
+            let anchor: i32 = |cv|::narrow_i64_to_i32_saturating(|layout|::caret(line,s.edit.anchor)/64);
+            let scroll: i32 = match {
+                run.width <= 14208 -> 0,
+                cursor < s.scroll -> cursor,
+                cursor > s.scroll +% 222 -> cursor -% 222,
+                _ -> s.scroll
+            };
+            s.scroll = scroll;
+            v.offset = 691 -% scroll;
+            v.cursor = v.offset +% cursor;
+            v.anchor = v.offset +% anchor;
+        },
+        false -> {}
+    };
+    run.ok
+}
+
+machine update(s: @mutable State, e: Event, v: @|poster|::View) terminates? {
+    match {
+        v.reset.clicked -> init(s),
+        v.red.clicked -> { s.palette = 0u32; },
+        v.blue.clicked -> { s.palette = 1u32; },
+        v.green.clicked -> { s.palette = 2u32; },
+        v.guides.clicked -> { s.show = !s.show; },
+        v.slider.pressed || v.slider.released -> { s.size = limit(32 +% ((e.x -% 687)/2)); },
+        v.slider.focused && e.key == 80u32 -> { s.size = limit(s.size -% 1); },
+        v.slider.focused && e.key == 79u32 -> { s.size = limit(s.size +% 1); },
+        v.title.focused -> {
+            match {
+                e.key == 80u32 -> |edit|::left(@s.text[..],@mutable s.edit,e.shift),
+                e.key == 79u32 -> |edit|::right(@s.text[..],@mutable s.edit,e.shift),
+                e.key == 42u32 -> { _ = |edit|::backspace(@mutable s.text[..],@mutable s.edit); },
+                e.key == 76u32 -> { _ = |edit|::delete(@mutable s.text[..],@mutable s.edit); },
+                e.text >= 32u32 && e.text != 127u32 -> { _ = |edit|::insert(@mutable s.text[..],@mutable s.edit,e.text); },
+                _ -> {}
+            };
+        },
+        _ -> {}
+    };
+}
+
+public machine frame(s: @mutable State, data: @[u8], pixels: @mutable [u8], e: Event) -> bool8 terminates? {
+    let f: |font|::Face = |font|::open(data);
+    mutable v: |poster|::View = controls(s,e);
+    update(s,e,@v);
+    v.size = s.size;
+    v.palette = s.palette;
+    v.show = s.show;
+    let ok: bool8 = f.valid && measure(s,data,@f,@mutable v,e);
+    let n: u64 = s.edit.length;
+    transition {
+        ok && n <= 64u64 -> |poster|::render(pixels,data,f,@s.text[..n],@v),
+        _ -> false
+    }
+}
+
+machine click(s: @mutable State, data: @[u8], pixels: @mutable [u8], x: i32, y: i32) -> bool8 terminates? {
+    frame(s,data,pixels,Event { x: x, y: y, down: true, pressed: true, .. })
+        && frame(s,data,pixels,Event { x: x, y: y, .. })
+}
+
+public machine exercise(s: @mutable State, data: @[u8], pixels: @mutable [u8]) -> bool8 terminates? {
+    click(s,data,pixels,800,400) && s.palette == 1u32
+        && click(s,data,pixels,881,34) && s.palette == 0u32
+        && click(s,data,pixels,911,201)
+        && frame(s,data,pixels,Event { text: 233u32, .. }) && s.edit.length == 7u64
+        && frame(s,data,pixels,Event { key: 80u32, shift: true, .. }) && s.edit.cursor == 5u64
+        && frame(s,data,pixels,Event { text: 33u32, .. })
+        && s.edit.length == 6u64 && s.text[5] == 33u8
+        && frame(s,data,pixels,Event { x: 900, y: 298, down: true, pressed: true, .. })
+        && frame(s,data,pixels,Event { x: 815, y: 340, down: true, .. })
+        && frame(s,data,pixels,Event { x: 815, y: 340, .. }) && s.size == 96
+        && click(s,data,pixels,798,410) && s.palette == 1u32
+        && click(s,data,pixels,888,502) && s.show
+}
