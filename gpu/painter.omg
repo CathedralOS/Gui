@@ -1,6 +1,9 @@
-use {gpu}/shader.omg as shaders;
+use program.omg;
+use {gpu}/resources.omg;
+use {gpu}/recording.omg;
+use {gpu}/contracts/commands.omg;
+
 use {omega}/language/core/memory/unsafe.omg;
-use {omega}/language/core/authority/presentation_authority.omg as presentation;
 use {omega}/language/core/numeric/numeric_conversion.omg as cv;
 use {gpu}/gpu.omg;
 use {gui}/ui.omg;
@@ -20,43 +23,9 @@ public machine open(
     width: u32,
     height: u32
 ) -> bool8
-    reaches |unsafe|::ForeignCodeExecution + |presentation|::SurfacePresentation
+    reaches |unsafe|::ForeignCodeExecution
 {
-    mutable scratch: [u8; 4096];
-    let source: [@[u8]; 31] = [
-        "#include <metal_stdlib>",
-        "using namespace metal;",
-        "struct Box { int4 area; int4 clip; uint4 paint; uint4 canvas; };",
-        "struct Varying { float4 position [[position]]; float2 local; uint index [[flat]]; };",
-        "vertex Varying place(uint vertexIndex [[vertex_id]],uint instance [[instance_id]],constant Box *boxes [[buffer(0)]]) {",
-        "    float2 corners[] = {{0,0},{1,0},{0,1},{0,1},{1,0},{1,1}};",
-        "    Box box = boxes[instance];",
-        "    float2 size = float2(box.area.zw);",
-        "    float2 local = corners[vertexIndex] * size;",
-        "    float2 ndc = (float2(box.area.xy) + local) / float2(box.canvas.xy) * float2(2,-2) + float2(-1,1);",
-        "    return {float4(ndc,0,1),local,instance};",
-        "}",
-        "fragment float4 paint(Varying input [[stage_in]], constant Box *boxes [[buffer(0)]]) {",
-        "    Box box = boxes[input.index];",
-        "    float2 point = float2(box.area.xy) + input.local;",
-        "    if (any(point < float2(box.clip.xy)) || any(point >= float2(box.clip.xy)+float2(box.clip.zw))) discard_fragment();",
-        "    float2 size = float2(box.area.zw);",
-        "    uint color = box.paint.x;",
-        "    float4 rgba = float4(color >> 24,(color >> 16) & 255,(color >> 8) & 255,color & 255) / 255.0;",
-        "    if (box.canvas.z > 0) {",
-        "        uint2 cell = min(uint2(input.local / size * float2(box.canvas.zw)),box.canvas.zw-1);",
-        "        uint bits = (cell.y < 4 ? box.paint.z : box.paint.w);",
-        "        if (((bits >> ((cell.y%4)*8 + box.canvas.z-1-cell.x)) & 1) == 0) discard_fragment();",
-        "    } else if (box.paint.y > 0) {",
-        "        float radius = min(float(box.paint.y),min(size.x,size.y)*0.5);",
-        "        float2 delta = abs(input.local - size*0.5) - size*0.5 + radius;",
-        "        float distance = length(max(delta,0.0)) + min(max(delta.x,delta.y),0.0) - radius;",
-        "        rgba.a *= saturate(0.5 - distance/max(fwidth(distance),0.001));",
-        "    }",
-        "    return rgba;",
-        "}"
-    ];
-    let ok: bool8 = width > 0 && height > 0 && |shaders|::compile(device, @mutable painter.pipeline, @source[..], @mutable scratch[..], "place", "paint", true);
+    let ok: bool8 = width > 0 && height > 0 && |program|::Program::create(device, @mutable painter.pipeline);
     match ok {
         true -> {
             painter.width = width;
@@ -71,9 +40,9 @@ public machine open(
 public machine close(
     painter: @mutable Painter
 )
-    reaches |unsafe|::ForeignCodeExecution + |presentation|::SurfacePresentation
+    reaches |unsafe|::ForeignCodeExecution
 {
-    |gpu|::Graphics::destroy_pipeline(@mutable painter.pipeline);
+    |resources|::destroy_pipeline(@mutable painter.pipeline);
     painter.width = 0;
     painter.height = 0;
     painter.used = 0;
@@ -81,28 +50,31 @@ public machine close(
 
 public machine flush(
     painter: @mutable Painter,
-    pass: @mutable |gpu|::Pass
+    pass: @mutable |recording|::Pass
 ) -> bool8
-    reaches |unsafe|::ForeignCodeExecution + |presentation|::SurfacePresentation
+    reaches |unsafe|::ForeignCodeExecution
 {
     let count: u64 = painter.used;
     painter.used = 0;
     let ok: bool8 = match {
         count == 0 -> true,
         count > painter.words.length || count % 16u64 != 0 -> false,
-        _ ->
-            |gpu|::Graphics::bind_pipeline(pass, @painter.pipeline) && |gpu|::Graphics::vertex_words(pass, 0, @painter.words[..count]) && |gpu|::Graphics::fragment_words(
-                pass,
-                0,
-                @painter.words[..count]
-            ) && |gpu|::Graphics::draw(pass, 0, 6, (count / 16u64) as u32)
+        _ -> {
+            let batch: [|commands|::Command; 4] = [
+                |commands|::Command::Pipeline { pipeline: @painter.pipeline },
+                |commands|::Command::VertexWords { slot: 0, words: @painter.words[..count] },
+                |commands|::Command::FragmentWords { slot: 0, words: @painter.words[..count] },
+                |commands|::Command::Draw { first: 0, count: 6, instances: (count / 16u64) as u32 }
+            ];
+            |recording|::batch(pass, @batch[..])
+        }
     };
     ok
 }
 
 machine queue(
     painter: @mutable Painter,
-    pass: @mutable |gpu|::Pass,
+    pass: @mutable |recording|::Pass,
     area: |ui|::Rect,
     clip: |ui|::Rect,
     radius: u32,
@@ -111,7 +83,7 @@ machine queue(
     columns: u32,
     rows: u32
 ) -> bool8
-    reaches |unsafe|::ForeignCodeExecution + |presentation|::SurfacePresentation
+    reaches |unsafe|::ForeignCodeExecution
 {
     let visible: |ui|::Rect = |ui|::intersect(area, clip);
     let ok: bool8 = match {
@@ -150,13 +122,13 @@ machine queue(
 
 public machine fill(
     painter: @mutable Painter,
-    pass: @mutable |gpu|::Pass,
+    pass: @mutable |recording|::Pass,
     area: |ui|::Rect,
     clip: |ui|::Rect,
     radius: u32,
     rgba: u32
 ) -> bool8
-    reaches |unsafe|::ForeignCodeExecution + |presentation|::SurfacePresentation
+    reaches |unsafe|::ForeignCodeExecution
 {
     queue(painter, pass, area, clip, radius, rgba, 0, 0, 0)
 }
@@ -164,7 +136,7 @@ public machine fill(
 // One byte per row, top row first, most significant used bit on the left.
 public machine bitmap(
     painter: @mutable Painter,
-    pass: @mutable |gpu|::Pass,
+    pass: @mutable |recording|::Pass,
     area: |ui|::Rect,
     clip: |ui|::Rect,
     rgba: u32,
@@ -172,7 +144,7 @@ public machine bitmap(
     columns: u32,
     rows: u32
 ) -> bool8
-    reaches |unsafe|::ForeignCodeExecution + |presentation|::SurfacePresentation
+    reaches |unsafe|::ForeignCodeExecution
 {
     columns > 0 && columns <= 8 && rows > 0 && rows <= 8 && queue(painter, pass, area, clip, 0, rgba, mask, columns, rows)
 }

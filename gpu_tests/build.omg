@@ -1,7 +1,6 @@
 use {omega}/build/dependency.omg;
 use {omega}/language/core/process/process_exit.omg as process;
 use {omega}/language/core/memory/unsafe.omg;
-use {omega}/language/core/authority/presentation_authority.omg as presentation;
 use main.omg;
 
 machine build(
@@ -9,9 +8,8 @@ machine build(
 ) {
     builder.product = BuildProduct::Application { name: "gui_gpu_check" };
     Build::enable_unsafe::<|unsafe|::ForeignCodeExecution>(builder);
-    let allowed: [BoundaryServiceReference; 3] = [
+    let allowed: [BoundaryServiceReference; 2] = [
         Build::service::<|unsafe|::ForeignCodeExecution>(builder),
-        Build::service::<|presentation|::SurfacePresentation>(builder),
         Build::service::<|process|::ProcessExit>(builder)
     ];
     _ = |dependency|::add(builder, |dependency|::from_source(Source::Bundled { name: "system" }), @allowed[..]);

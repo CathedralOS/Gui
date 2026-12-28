@@ -1,0 +1,10 @@
+use {omega}/language/core/memory/unsafe.omg;
+use {gpu}/gpu.omg;
+
+public boundary trait Program {
+    machine create(
+        device: @|gpu|::Device,
+        pipeline: @mutable |gpu|::Pipeline
+    ) -> bool8
+        reaches |unsafe|::ForeignCodeExecution;
+}

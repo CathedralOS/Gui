@@ -1,0 +1,49 @@
+use {omega}/language/core/memory/unsafe.omg;
+use {gpu}/gpu.omg;
+use {gpu}/providers/metal/shader.omg;
+use program.omg;
+
+public Metal satisfies |program|::Program {
+    machine create(
+        device: @|gpu|::Device,
+        pipeline: @mutable |gpu|::Pipeline
+    ) -> bool8
+        reaches |unsafe|::ForeignCodeExecution
+    {
+        mutable scratch: [u8; 4096];
+        let source: [@[u8]; 31] = [
+            "#include <metal_stdlib>",
+            "using namespace metal;",
+            "struct Box { int4 area; int4 clip; uint4 paint; uint4 canvas; };",
+            "struct Varying { float4 position [[position]]; float2 local; uint index [[flat]]; };",
+            "vertex Varying place(uint vertexIndex [[vertex_id]],uint instance [[instance_id]],constant Box *boxes [[buffer(0)]]) {",
+            "    float2 corners[] = {{0,0},{1,0},{0,1},{0,1},{1,0},{1,1}};",
+            "    Box box = boxes[instance];",
+            "    float2 size = float2(box.area.zw);",
+            "    float2 local = corners[vertexIndex] * size;",
+            "    float2 ndc = (float2(box.area.xy) + local) / float2(box.canvas.xy) * float2(2,-2) + float2(-1,1);",
+            "    return {float4(ndc,0,1),local,instance};",
+            "}",
+            "fragment float4 paint(Varying input [[stage_in]], constant Box *boxes [[buffer(0)]]) {",
+            "    Box box = boxes[input.index];",
+            "    float2 point = float2(box.area.xy) + input.local;",
+            "    if (any(point < float2(box.clip.xy)) || any(point >= float2(box.clip.xy)+float2(box.clip.zw))) discard_fragment();",
+            "    float2 size = float2(box.area.zw);",
+            "    uint color = box.paint.x;",
+            "    float4 rgba = float4(color >> 24,(color >> 16) & 255,(color >> 8) & 255,color & 255) / 255.0;",
+            "    if (box.canvas.z > 0) {",
+            "        uint2 cell = min(uint2(input.local / size * float2(box.canvas.zw)),box.canvas.zw-1);",
+            "        uint bits = (cell.y < 4 ? box.paint.z : box.paint.w);",
+            "        if (((bits >> ((cell.y%4)*8 + box.canvas.z-1-cell.x)) & 1) == 0) discard_fragment();",
+            "    } else if (box.paint.y > 0) {",
+            "        float radius = min(float(box.paint.y),min(size.x,size.y)*0.5);",
+            "        float2 delta = abs(input.local - size*0.5) - size*0.5 + radius;",
+            "        float distance = length(max(delta,0.0)) + min(max(delta.x,delta.y),0.0) - radius;",
+            "        rgba.a *= saturate(0.5 - distance/max(fwidth(distance),0.001));",
+            "    }",
+            "    return rgba;",
+            "}"
+        ];
+        |shader|::compile(device, pipeline, @source[..], @mutable scratch[..], "place", "paint", |gpu|::Layout { vertices: 1, fragments: 1, textures: 0 }, true)
+    }
+}
