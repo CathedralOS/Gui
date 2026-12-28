@@ -10,6 +10,8 @@ A freestanding immediate-mode GUI core written in Omega. Applications use ordina
 
 The optional [GPU painter](gpu/painter.omg) writes into the application's open [Gpu](https://github.com/CathedralOS/Gpu) pass. Core layout and input remain freestanding. Check out `Gpu` beside `Gui`, then add `Gui`, `Gui/gpu` and `Gpu/source` as shown in the [example build](gpu_tests/build.omg).
 
+[Build](gpu/build.omg) selects a [shader implementation](gpu/shaders/metal.omg) for the [program interface](gpu/program.omg). The painter submits a borrowed command list to `|recording|::Pass`. Each flush binds both shader stages and draws the instances. The painter needs `ForeignCodeExecution` only. The host owns presentation and submission.
+
 Open a painter once per device with the logical canvas dimensions. Use `fill` for clipped rectangles and rounded corners, and `bitmap` for small one-bit masks up to 8×8. Colors use 0xRRGGBBAA. The painter batches up to 64 instances per draw. Flush before switching renderers or submitting. Close the painter before closing the device. The software painter still handles Scribe outline text.
 
 ```omega
