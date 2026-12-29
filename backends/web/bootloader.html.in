@@ -337,17 +337,20 @@
       app.memory.grow(pages);
     }
     const state = alignedState;
-    app.boot(state);
     (function loadEmbeddedFpak() {
       const el = document.getElementById('fabrica-assets');
       if (!el || typeof app.wasm_fmesh_buf_ptr !== 'function' || typeof app.wasm_load_fmesh !== 'function') return;
       const bytes = decodeBase64(el.textContent || '');
       if (bytes.length < 8 || bytes[0] !== 0x46 || bytes[1] !== 0x50 || bytes[2] !== 0x41 || bytes[3] !== 0x4B) return;
       const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-      const count = dv.getUint32(4, true);
+      let count = dv.getUint32(4, true);
+      let off = 8;
+      if (bytes.length >= 16 && count === 1 && dv.getUint32(12, true) === bytes.length) {
+        count = dv.getUint32(8, true);
+        off = 16;
+      }
       const ptr = Number(app.wasm_fmesh_buf_ptr(state));
       const cap = Number(app.wasm_fmesh_buf_cap(state));
-      let off = 8;
       for (let i = 0; i < count && off + 8 <= bytes.length; i++) {
         const slot = dv.getUint32(off, true);
         const len = dv.getUint32(off + 4, true);
@@ -359,6 +362,7 @@
         off += len;
       }
     })();
+    app.boot(state);
 
     // GPU initialization: WebGPU -> WebGL 2 -> CPU 2D canvas.
     const qs = new URLSearchParams(location.search);
