@@ -4,6 +4,6 @@ machine build(builder: @mutable BuildPlan) {
     builder.product = BuildProduct::Package { name: "specimen" };
     _ = Build::dependency(builder, |dependency|::from_source(Source::Path { location: "../.." }));
     _ = Build::dependency(builder, |dependency|::from_source(Source::Path { location: "../../software" }));
-    _ = Build::dependency(builder, |dependency|::from_source(Source::Path { location: "../../../Illumination" }));
+    _ = Build::dependency(builder, |dependency|::from_source(Source::Path { location: "../../../Vector" }));
     _ = Build::dependency(builder, |dependency|::from_source(Source::Path { location: "../../../Scribe" }));
 }

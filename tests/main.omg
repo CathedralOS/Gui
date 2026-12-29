@@ -6,30 +6,30 @@ use {omega}/language/core/process/process_exit.omg as exit;
 
 machine layout() -> bool8 {
     mutable list: |ui|::Layout = |ui|::vertical(|ui|::rect(20, 30, 50, 60), 4);
-    let a: |ui|::Rect = |ui|::take(@mutable list, 10);
-    let b: |ui|::Rect = |ui|::allocate(@mutable list, 80, 50);
+    let item_a: |ui|::Rect = |ui|::take(@mutable list, 10);
+    let item_b: |ui|::Rect = |ui|::allocate(@mutable list, 80, 50);
     let unused: |ui|::Rect = |ui|::remaining(@list);
-    mutable nested: |ui|::Layout = |ui|::child(@list, b, true, 2);
-    let c: |ui|::Rect = |ui|::take(@mutable nested, 40);
-    let d: |ui|::Rect = |ui|::take(@mutable nested, 20);
-    let clip: |ui|::Rect = |ui|::intersect(d, nested.clip);
-    let pad: |ui|::Rect = |ui|::inset(a, 2, 3);
+    mutable nested: |ui|::Layout = |ui|::child(@list, item_b, true, 2);
+    let item_c: |ui|::Rect = |ui|::take(@mutable nested, 40);
+    let item_d: |ui|::Rect = |ui|::take(@mutable nested, 20);
+    let clip: |ui|::Rect = |ui|::intersect(item_d, nested.clip);
+    let pad: |ui|::Rect = |ui|::inset(item_a, 2, 3);
     let edge: |ui|::Rect = |ui|::rect(2147483640, 0, 80, -1);
-    a.x == 20 && a.w == 50 && b.y == 44 && unused.h == 0
-        && c.x == 20 && c.h == 50 && d.x == 62 && d.w == 20 && clip.w == 8 && clip.h == 46
+    item_a.x == 20 && item_a.w == 50 && item_b.y == 44 && unused.h == 0
+        && item_c.x == 20 && item_c.h == 50 && item_d.x == 62 && item_d.w == 20 && clip.w == 8 && clip.h == 46
         && |ui|::contains(clip, 69, 89) && !|ui|::contains(clip, 70, 89)
         && pad.x == 22 && pad.h == 4 && edge.h == 0 && |ui|::right(edge) == 2147483647
 }
 
 machine scrolling() -> bool8 {
-    let a: |ui|::Rows = |ui|::visible_rows(9000000u64, 20, 120000005, 40);
-    let b: |ui|::Rows = |ui|::visible_rows(4u64, 20, 50, 90);
-    let c: |ui|::Rows = |ui|::visible_rows(4u64, 20, 1000, 90);
-    let d: |ui|::Rows = |ui|::visible_rows(9000000u64, 0, 45, 10);
-    let e: |ui|::Rows = |ui|::visible_rows(4u64, 20, -2, 20);
-    a.first == 6000000u64 && a.end == 6000003u64 && a.y == -5
-        && b.first == 2u64 && b.end == 4u64 && b.y == -10
-        && c.first == 4u64 && c.end == 4u64 && d.end == 0u64 && e.first == 0u64 && e.end == 1u64
+    let item_a: |ui|::Rows = |ui|::visible_rows(9000000u64, 20, 120000005, 40);
+    let item_b: |ui|::Rows = |ui|::visible_rows(4u64, 20, 50, 90);
+    let item_c: |ui|::Rows = |ui|::visible_rows(4u64, 20, 1000, 90);
+    let item_d: |ui|::Rows = |ui|::visible_rows(9000000u64, 0, 45, 10);
+    let item_e: |ui|::Rows = |ui|::visible_rows(4u64, 20, -2, 20);
+    item_a.first == 6000000u64 && item_a.end == 6000003u64 && item_a.y == -5
+        && item_b.first == 2u64 && item_b.end == 4u64 && item_b.y == -10
+        && item_c.first == 4u64 && item_c.end == 4u64 && item_d.end == 0u64 && item_e.first == 0u64 && item_e.end == 1u64
 }
 
 machine pair(ctx: @mutable |ui|::Ui, row: @mutable |ui|::Slot, icon: @mutable |ui|::Slot, input: |ui|::Input) {
@@ -122,31 +122,31 @@ machine reorder() -> bool8 {
 
 machine wheel() -> bool8 {
     mutable state: |scroll|::Scroll;
-    let a: |scroll|::View = |scroll|::rows(@mutable state, 1000000u64, 24, 144, 23999851);
-    let b: |scroll|::View = |scroll|::rows(@mutable state, 1000000u64, 24, 144, 42);
-    let c: |scroll|::View = |scroll|::rows(@mutable state, 200u64, 24, 144, 0);
-    let d: |scroll|::View = |scroll|::rows(@mutable state, 200u64, 24, 144, -4800);
+    let item_a: |scroll|::View = |scroll|::rows(@mutable state, 1000000u64, 24, 144, 23999851);
+    let item_b: |scroll|::View = |scroll|::rows(@mutable state, 1000000u64, 24, 144, 42);
+    let item_c: |scroll|::View = |scroll|::rows(@mutable state, 200u64, 24, 144, 0);
+    let item_d: |scroll|::View = |scroll|::rows(@mutable state, 200u64, 24, 144, -4800);
     state.offset = 4800000001u64;
-    let e: |scroll|::View = |scroll|::rows(@mutable state, 400000000u64, 24, 144, 0);
-    let f: |scroll|::View = |scroll|::rows(@mutable state, 400000000u64, 24, 144, -2147483648);
-    a.rows.first == 999993u64 && a.rows.end == 1000000u64 && a.rows.y == -19
-        && b.remaining == 37 && b.rows.first == 999994u64 && b.rows.y == 0
-        && c.changed && c.rows.first == 194u64 && c.remaining == 0
-        && d.rows.first == 0u64 && d.remaining == -144
-        && e.rows.first == 200000000u64 && e.rows.y == -1 && f.remaining == 0
+    let item_e: |scroll|::View = |scroll|::rows(@mutable state, 400000000u64, 24, 144, 0);
+    let item_f: |scroll|::View = |scroll|::rows(@mutable state, 400000000u64, 24, 144, -2147483648);
+    item_a.rows.first == 999993u64 && item_a.rows.end == 1000000u64 && item_a.rows.y == -19
+        && item_b.remaining == 37 && item_b.rows.first == 999994u64 && item_b.rows.y == 0
+        && item_c.changed && item_c.rows.first == 194u64 && item_c.remaining == 0
+        && item_d.rows.first == 0u64 && item_d.remaining == -144
+        && item_e.rows.first == 200000000u64 && item_e.rows.y == -1 && item_f.remaining == 0
         && state.offset == 2652516353u64
 }
 
 machine dirty() -> bool8 terminates? {
     let view: |ui|::Rect = |ui|::rect(0, 0, 4000, 2000);
-    mutable d: |damage|::Damage = |damage|::begin(view);
+    mutable item_d: |damage|::Damage = |damage|::begin(view);
     mutable buffer: [|ui|::Rect; 2];
-    |damage|::moved(@mutable d, @mutable buffer[..], |ui|::rect(-1, -3, 5, 7), |ui|::rect(3998, 1998, 10, 10));
-    let first: |ui|::Rect = |damage|::region(@d, @buffer[..], 0u64);
-    let last: |ui|::Rect = |damage|::region(@d, @buffer[..], 1u64);
-    let apart: bool8 = d.count == 2u64 && first.w == 4 && first.h == 4 && last.w == 2 && last.h == 2;
-    |damage|::add(@mutable d, @mutable buffer[..], |ui|::rect(2, 2, 3997, 1997));
-    let joined: bool8 = d.count == 1u64 && !d.fallback;
+    |damage|::moved(@mutable item_d, @mutable buffer[..], |ui|::rect(-1, -3, 5, 7), |ui|::rect(3998, 1998, 10, 10));
+    let first: |ui|::Rect = |damage|::region(@item_d, @buffer[..], 0u64);
+    let last: |ui|::Rect = |damage|::region(@item_d, @buffer[..], 1u64);
+    let apart: bool8 = item_d.count == 2u64 && first.w == 4 && first.h == 4 && last.w == 2 && last.h == 2;
+    |damage|::add(@mutable item_d, @mutable buffer[..], |ui|::rect(2, 2, 3997, 1997));
+    let joined: bool8 = item_d.count == 1u64 && !item_d.fallback;
     mutable overflow: |damage|::Damage = |damage|::begin(view);
     |damage|::moved(@mutable overflow, @mutable buffer[..], first, last);
     |damage|::add(@mutable overflow, @mutable buffer[..], |ui|::rect(8, 8, 10, 10));
@@ -248,18 +248,18 @@ machine bridge() -> bool8 terminates? {
     // The new horizontal strip misses the first square. Its union with
     // the upright strip nevertheless covers that square, requiring a rescan.
     let viewport: |ui|::Rect = |ui|::rect(0, 0, 90, 90);
-    mutable d: |damage|::Damage = |damage|::begin(viewport);
+    mutable item_d: |damage|::Damage = |damage|::begin(viewport);
     mutable buffer: [|ui|::Rect; 2];
-    |damage|::add(@mutable d, @mutable buffer[..], |ui|::rect(5, 5, 10, 10));
-    |damage|::add(@mutable d, @mutable buffer[..], |ui|::rect(30, 0, 10, 30));
-    |damage|::add(@mutable d, @mutable buffer[..], |ui|::rect(0, 25, 40, 10));
-    let merged: |ui|::Rect = |damage|::region(@d, @buffer[..], 0u64);
-    let initial: bool8 = !d.fallback && d.count == 1u64 && merged.w == 40 && merged.h == 35;
-    |damage|::add(@mutable d, @mutable buffer[..], |ui|::rect(50, 2, 1, 1));
-    |damage|::add(@mutable d, @mutable buffer[..], |ui|::rect(70, 2, 1, 1));
-    |damage|::add(@mutable d, @mutable buffer[..], |ui|::rect(89, 89, 5, 5));
-    let last: |ui|::Rect = |damage|::region(@d, @buffer[..], 0u64);
-    initial && d.fallback && d.count == 1u64 && last.w == 90 && last.h == 90
+    |damage|::add(@mutable item_d, @mutable buffer[..], |ui|::rect(5, 5, 10, 10));
+    |damage|::add(@mutable item_d, @mutable buffer[..], |ui|::rect(30, 0, 10, 30));
+    |damage|::add(@mutable item_d, @mutable buffer[..], |ui|::rect(0, 25, 40, 10));
+    let merged: |ui|::Rect = |damage|::region(@item_d, @buffer[..], 0u64);
+    let initial: bool8 = !item_d.fallback && item_d.count == 1u64 && merged.w == 40 && merged.h == 35;
+    |damage|::add(@mutable item_d, @mutable buffer[..], |ui|::rect(50, 2, 1, 1));
+    |damage|::add(@mutable item_d, @mutable buffer[..], |ui|::rect(70, 2, 1, 1));
+    |damage|::add(@mutable item_d, @mutable buffer[..], |ui|::rect(89, 89, 5, 5));
+    let last: |ui|::Rect = |damage|::region(@item_d, @buffer[..], 0u64);
+    initial && item_d.fallback && item_d.count == 1u64 && last.w == 90 && last.h == 90
 }
 
 machine main() terminates? reaches |exit|::ProcessExit {
