@@ -8,9 +8,9 @@ machine build(
     builder.product = BuildProduct::Application { name: "gui2_tests" };
     let services: [BoundaryServiceReference; 1] = [Build::service::<|exit|::ProcessExit>(builder)];
     _ = |dependency|::add(builder, |dependency|::from_source(Source::Bundled { name: "system" }), @services[..]);
-    _ = Build::dependency(builder, |dependency|::from_source(Source::Path { location: "../../core" }));
-    _ = Build::dependency(builder, |dependency|::from_source(Source::Path { location: "../../scene" }));
-    _ = Build::dependency(builder, |dependency|::from_source(Source::Path { location: "../../backends/software" }));
+    _ = Build::dependency(builder, |dependency|::from_source(Source::Path { location: "../core" }));
+    _ = Build::dependency(builder, |dependency|::from_source(Source::Path { location: "../scene" }));
+    _ = Build::dependency(builder, |dependency|::from_source(Source::Path { location: "../backends/software" }));
     Build::bind(builder, linux_x86_64::ProgramEntry, |app|::main);
     Build::bind(builder, linux_arm64::ProgramEntry, |app|::main);
     Build::bind(builder, macos_arm64::ProgramEntry, |app|::main);
