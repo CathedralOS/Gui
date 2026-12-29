@@ -3,7 +3,7 @@ use {omega}/build/dependency.omg;
 machine build(builder: @mutable BuildPlan) {
     builder.product = BuildProduct::Package { name: "gui_software" };
     _ = Build::dependency(builder, |dependency|::from_source(Source::Path { location: ".." }));
-    _ = Build::dependency(builder, |dependency|::from_source(Source::Path { location: "../../Illumination" }));
+    _ = Build::dependency(builder, |dependency|::from_source(Source::Path { location: "../../Vector" }));
     _ = Build::dependency(builder, |dependency|::from_source(Source::Path { location: "../../Scribe" }));
     _ = Build::dependency(builder, |dependency|::from_source(Source::Path { location: "../../Scribe/illumination" }));
 }
