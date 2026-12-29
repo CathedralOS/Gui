@@ -34,6 +34,23 @@ public const ICON_CHEVRON_DOWN: u32 = 16u32;
 public const ICON_CHEVRON_RIGHT: u32 = 17u32;
 public const ICON_FOLDER: u32 = 18u32;
 public const ICON_LAYERS: u32 = 19u32;
+public const ICON_SETTINGS: u32 = 20u32;
+public const ICON_EXPAND: u32 = 21u32;
+public const ICON_COLLAPSE: u32 = 22u32;
+public const ICON_RESET: u32 = 23u32;
+public const ICON_CUTAWAY: u32 = 24u32;
+public const ICON_XRAY: u32 = 25u32;
+public const ICON_SHELL: u32 = 26u32;
+public const ICON_DISPLAY: u32 = 27u32;
+public const ICON_STEP: u32 = 28u32;
+public const ICON_EXPORT: u32 = 29u32;
+public const ICON_SEARCH: u32 = 30u32;
+public const ICON_CHECK: u32 = 31u32;
+public const ICON_MOUSE: u32 = 32u32;
+public const ICON_ZOOM: u32 = 33u32;
+public const ICON_BOARD: u32 = 34u32;
+public const ICON_BATTERY: u32 = 35u32;
+public const ICON_PLUG: u32 = 36u32;
 
 public data AtlasScratch {
     glyphs: [|slayout|::Glyph; 128];
@@ -574,6 +591,190 @@ machine paint_icon_shapes(
             stroke_seg(dst, surf, ox, oy, sz, 36, 88, 120, 44, 18, scratch);
             stroke_seg(dst, surf, ox, oy, sz, 36, 136, 120, 180, 18, scratch);
             stroke_seg(dst, surf, ox, oy, sz, 120, 180, 204, 136, 18, scratch);
+        },
+        icon_id == ICON_FOLDER -> {
+            stroke_seg(dst, surf, ox, oy, sz, 34, 62, 98, 62, 18, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 98, 62, 118, 84, 18, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 118, 84, 206, 84, 18, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 206, 84, 206, 182, 18, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 206, 182, 34, 182, 18, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 34, 182, 34, 62, 18, scratch);
+        },
+        icon_id == ICON_GAMEPAD -> {
+            stroke_seg(dst, surf, ox, oy, sz, 56, 78, 184, 78, 18, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 184, 78, 208, 128, 18, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 208, 128, 192, 174, 18, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 192, 174, 154, 152, 18, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 154, 152, 86, 152, 18, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 86, 152, 48, 174, 18, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 48, 174, 32, 128, 18, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 32, 128, 56, 78, 18, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 66, 116, 102, 116, 18, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 84, 98, 84, 134, 18, scratch);
+            icon_rect(dst, surf, ox, oy, sz, 152, 102, 22, 22, 3);
+            icon_rect(dst, surf, ox, oy, sz, 134, 120, 22, 22, 3);
+        },
+        icon_id == ICON_SETTINGS -> {
+            stroke_seg(dst, surf, ox, oy, sz, 120, 30, 120, 62, 22, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 120, 178, 120, 210, 22, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 30, 120, 62, 120, 22, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 178, 120, 210, 120, 22, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 56, 56, 78, 78, 22, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 162, 162, 184, 184, 22, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 184, 56, 162, 78, 22, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 78, 162, 56, 184, 22, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 76, 120, 96, 78, 20, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 96, 78, 144, 78, 20, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 144, 78, 164, 120, 20, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 164, 120, 144, 162, 20, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 144, 162, 96, 162, 20, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 96, 162, 76, 120, 20, scratch);
+        },
+        icon_id == ICON_EXPAND -> {
+            stroke_seg(dst, surf, ox, oy, sz, 44, 90, 44, 44, 20, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 44, 44, 90, 44, 20, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 150, 44, 196, 44, 20, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 196, 44, 196, 90, 20, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 196, 150, 196, 196, 20, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 196, 196, 150, 196, 20, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 90, 196, 44, 196, 20, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 44, 196, 44, 150, 20, scratch);
+        },
+        icon_id == ICON_COLLAPSE -> {
+            stroke_seg(dst, surf, ox, oy, sz, 94, 44, 94, 94, 20, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 94, 94, 44, 94, 20, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 146, 44, 146, 94, 20, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 146, 94, 196, 94, 20, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 146, 196, 146, 146, 20, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 146, 146, 196, 146, 20, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 94, 196, 94, 146, 20, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 94, 146, 44, 146, 20, scratch);
+        },
+        icon_id == ICON_RESET -> {
+            stroke_seg(dst, surf, ox, oy, sz, 56, 108, 74, 62, 20, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 74, 62, 134, 50, 20, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 134, 50, 184, 86, 20, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 184, 86, 184, 152, 20, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 184, 152, 134, 188, 20, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 134, 188, 74, 174, 20, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 44, 72, 56, 112, 20, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 56, 112, 96, 102, 20, scratch);
+        },
+        icon_id == ICON_CUTAWAY -> {
+            stroke_seg(dst, surf, ox, oy, sz, 44, 196, 196, 44, 20, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 48, 56, 136, 56, 18, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 48, 56, 48, 144, 18, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 192, 184, 104, 184, 18, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 192, 184, 192, 96, 18, scratch);
+        },
+        icon_id == ICON_XRAY -> {
+            stroke_seg(dst, surf, ox, oy, sz, 52, 52, 188, 52, 16, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 188, 52, 188, 188, 16, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 188, 188, 52, 188, 16, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 52, 188, 52, 52, 16, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 88, 88, 152, 88, 16, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 152, 88, 152, 152, 16, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 152, 152, 88, 152, 16, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 88, 152, 88, 88, 16, scratch);
+        },
+        icon_id == ICON_SHELL -> {
+            stroke_seg(dst, surf, ox, oy, sz, 44, 72, 196, 72, 20, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 196, 72, 206, 120, 20, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 206, 120, 196, 168, 20, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 196, 168, 44, 168, 20, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 44, 168, 34, 120, 20, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 34, 120, 44, 72, 20, scratch);
+            icon_rect(dst, surf, ox, oy, sz, 84, 94, 72, 52, 2);
+        },
+        icon_id == ICON_DISPLAY -> {
+            stroke_seg(dst, surf, ox, oy, sz, 36, 52, 204, 52, 18, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 204, 52, 204, 154, 18, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 204, 154, 36, 154, 18, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 36, 154, 36, 52, 18, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 120, 154, 120, 188, 18, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 80, 188, 160, 188, 18, scratch);
+        },
+        icon_id == ICON_STEP -> {
+            fill_tri(dst, surf, ox, oy, sz, 56, 58, 154, 120, 56, 182, scratch);
+            icon_rect(dst, surf, ox, oy, sz, 162, 58, 26, 124, 2);
+        },
+        icon_id == ICON_EXPORT -> {
+            stroke_seg(dst, surf, ox, oy, sz, 120, 42, 120, 148, 20, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 78, 108, 120, 152, 20, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 162, 108, 120, 152, 20, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 44, 164, 44, 194, 20, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 44, 194, 196, 194, 20, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 196, 194, 196, 164, 20, scratch);
+        },
+        icon_id == ICON_SEARCH -> {
+            stroke_seg(dst, surf, ox, oy, sz, 52, 102, 74, 58, 20, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 74, 58, 126, 58, 20, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 126, 58, 148, 102, 20, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 148, 102, 126, 146, 20, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 126, 146, 74, 146, 20, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 74, 146, 52, 102, 20, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 140, 140, 194, 194, 22, scratch);
+        },
+        icon_id == ICON_CHECK -> {
+            stroke_seg(dst, surf, ox, oy, sz, 48, 126, 98, 174, 24, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 98, 174, 194, 72, 24, scratch);
+        },
+        icon_id == ICON_MOUSE -> {
+            stroke_seg(dst, surf, ox, oy, sz, 74, 62, 120, 42, 18, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 120, 42, 166, 62, 18, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 166, 62, 166, 168, 18, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 166, 168, 120, 196, 18, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 120, 196, 74, 168, 18, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 74, 168, 74, 62, 18, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 120, 72, 120, 108, 18, scratch);
+        },
+        icon_id == ICON_ZOOM -> {
+            stroke_seg(dst, surf, ox, oy, sz, 52, 102, 74, 58, 18, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 74, 58, 126, 58, 18, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 126, 58, 148, 102, 18, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 148, 102, 126, 146, 18, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 126, 146, 74, 146, 18, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 74, 146, 52, 102, 18, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 140, 140, 194, 194, 22, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 82, 102, 118, 102, 16, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 100, 84, 100, 120, 16, scratch);
+        },
+        icon_id == ICON_CHIP -> {
+            icon_rect(dst, surf, ox, oy, sz, 70, 70, 100, 100, 2);
+            stroke_seg(dst, surf, ox, oy, sz, 92, 36, 92, 70, 18, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 148, 36, 148, 70, 18, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 92, 170, 92, 204, 18, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 148, 170, 148, 204, 18, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 36, 92, 70, 92, 18, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 36, 148, 70, 148, 18, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 170, 92, 204, 92, 18, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 170, 148, 204, 148, 18, scratch);
+        },
+        icon_id == ICON_BOARD -> {
+            stroke_seg(dst, surf, ox, oy, sz, 44, 52, 196, 52, 18, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 196, 52, 196, 188, 18, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 196, 188, 44, 188, 18, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 44, 188, 44, 52, 18, scratch);
+            icon_rect(dst, surf, ox, oy, sz, 78, 84, 56, 56, 2);
+            stroke_seg(dst, surf, ox, oy, sz, 134, 112, 168, 112, 16, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 168, 112, 168, 158, 16, scratch);
+        },
+        icon_id == ICON_BATTERY -> {
+            stroke_seg(dst, surf, ox, oy, sz, 38, 78, 182, 78, 18, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 182, 78, 182, 162, 18, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 182, 162, 38, 162, 18, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 38, 162, 38, 78, 18, scratch);
+            icon_rect(dst, surf, ox, oy, sz, 184, 100, 20, 40, 1);
+            icon_rect(dst, surf, ox, oy, sz, 56, 96, 86, 48, 1);
+        },
+        icon_id == ICON_PLUG -> {
+            stroke_seg(dst, surf, ox, oy, sz, 88, 46, 88, 92, 20, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 152, 46, 152, 92, 20, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 66, 92, 174, 92, 20, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 66, 92, 82, 154, 20, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 174, 92, 158, 154, 20, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 82, 154, 158, 154, 20, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 120, 154, 120, 198, 20, scratch);
         },
         _ -> {
             icon_rect(dst, surf, ox, oy, sz, 48, 48, 144, 144, 3);

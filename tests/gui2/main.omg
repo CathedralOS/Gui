@@ -8,6 +8,7 @@ use {gui_core}/layout.omg;
 use {gui_core}/interaction.omg as inter;
 use {gui_core}/motion.omg;
 use {gui_core}/patterns.omg as pat;
+use {gui_core}/text_input.omg;
 use {gui_scene}/style.omg as sty;
 use {gui_scene}/display_list.omg as dl;
 use {gui_scene}/atlas.omg;
@@ -141,7 +142,29 @@ machine test_interaction_and_patterns(
     |inter|::resolve(@mutable ui);
     let drag_res: |pat|::ValueDragResult = |pat|::step_value_drag(@ui, @slider, track, 0, 0, 100, 5, true);
 
-    resp.clicked && opened && closed_ok && toast_alive && toast_done && drag_res.changed && drag_res.value == 50
+    // Headless text field + case-insensitive substring matching.
+    mutable search: |text_input|::TextFieldState = |text_input|::text_field_init();
+    |text_input|::text_field_focus(@mutable search, true);
+    _ = |text_input|::text_field_handle_key(@mutable search, 0u32, 67u32); // 'C'
+    _ = |text_input|::text_field_handle_key(@mutable search, 0u32, 112u32); // 'p'
+    _ = |text_input|::text_field_handle_key(@mutable search, 0u32, 117u32); // 'u'
+    _ = |text_input|::text_field_handle_key(@mutable search, 0u32, 120u32); // 'x'
+    _ = |text_input|::text_field_handle_key(@mutable search, 8u32, 0u32); // Backspace
+    let search_ok: bool8 = search.length == 3u64 && |text_input|::text_field_matches_ci(@search, "ARM7TDMI CPU Core") && !|text_input|::text_field_matches_ci(
+        @search,
+        "Battery Door"
+    );
+
+    // Modal + scroll bounds.
+    mutable modal: |pat|::ModalState = |pat|::modal_init();
+    |pat|::modal_open(@mutable modal, 2u32);
+    _ = |pat|::modal_tick(@mutable modal, 16.0f32, true);
+    mutable scroll: |pat|::ScrollState = |pat|::scroll_init();
+    |pat|::scroll_set_bounds(@mutable scroll, 500, 200);
+    _ = |pat|::scroll_apply_delta(@mutable scroll, 120);
+    let modal_scroll_ok: bool8 = |pat|::modal_visible(@modal) && modal.page == 2u32 && scroll.offset == 120 && scroll.max_offset == 300;
+
+    resp.clicked && opened && closed_ok && toast_alive && toast_done && drag_res.changed && drag_res.value == 50 && search_ok && modal_scroll_ok
 }
 
 machine step_spring_loop(
@@ -216,7 +239,7 @@ machine test_scene_and_software_raster(
     mutable scratch: |af|::AtlasScratch;
     |dl|::begin(@mutable list, 160u32, 120u32, 1.0f32);
     |atlas|::init(@mutable atl, @mutable atl_px[..]);
-    let theme: |sty|::Theme = |sty|::theme_studio_dark();
+    let theme: |sty|::Theme = |sty|::theme_nostalgia_night();
 
     // Emit frosted-glass card with shadow + vector icons.
     let card: |sty|::BoxStyle = |sty|::glass_box(theme.glass_fill, 14.0f32, theme.glass_border, 14.0f32, 6.0f32, 0x00000088u32);
@@ -227,7 +250,7 @@ machine test_scene_and_software_raster(
         @mutable atl,
         @mutable atl_px[..],
         |geom|::rect_f(32.0f32, 44.0f32, 24.0f32, 24.0f32),
-        |af|::ICON_AUDIO_ON,
+        |af|::ICON_SETTINGS,
         theme.accent_border,
         1.0f32,
         @mutable scratch
@@ -238,7 +261,7 @@ machine test_scene_and_software_raster(
         @mutable atl,
         @mutable atl_px[..],
         |geom|::rect_f(68.0f32, 44.0f32, 24.0f32, 24.0f32),
-        |af|::ICON_REWIND,
+        |af|::ICON_SHELL,
         theme.accent_text,
         1.0f32,
         @mutable scratch

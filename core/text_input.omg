@@ -1,0 +1,327 @@
+// Pure freestanding headless text-field state machine (`reaches none`).
+// Owns editing buffer, cursor position, focus, caret blink timer, and case-insensitive
+// substring matching with ZERO visual or styling opinions.
+
+public const TEXT_FIELD_CAPACITY: u64 = 64u64;
+
+public data TextFieldState {
+    bytes: [u8; 64];
+    length: u64;
+    cursor: u64;
+    focused: bool8;
+    caret_blink_ms: f32;
+}
+
+public machine text_field_init(
+) -> TextFieldState {
+    TextFieldState {
+        length: 0u64,
+        cursor: 0u64,
+        focused: false,
+        caret_blink_ms: 0.0f32,
+        ..
+    }
+}
+
+public machine text_field_focus(
+    field: @mutable TextFieldState,
+    is_focused: bool8
+) {
+    field.focused = is_focused;
+    match is_focused {
+        true -> {
+            field.caret_blink_ms = 0.0f32;
+        },
+        false -> {}
+    };
+}
+
+public machine text_field_clear(
+    field: @mutable TextFieldState
+) {
+    field.length = 0u64;
+    field.cursor = 0u64;
+    field.caret_blink_ms = 0.0f32;
+}
+
+public machine text_field_insert_char(
+    field: @mutable TextFieldState,
+    ascii_code: u32
+) -> bool8
+    terminates?
+{
+    let is_printable: bool8 = ascii_code >= 32u32 && ascii_code <= 126u32;
+    let has_capacity: bool8 = field.length < TEXT_FIELD_CAPACITY;
+    let cursor_pos: u64 = match field.cursor <= field.length {
+        true -> field.cursor,
+        false -> field.length
+    };
+    let inserted: bool8 = match is_printable && has_capacity {
+        false -> false,
+        true -> {
+            shift_right(@mutable field.bytes[..], field.length, cursor_pos);
+            field.bytes[cursor_pos] = (ascii_code & 127u32) as u8;
+            field.length = field.length +| 1u64;
+            field.cursor = cursor_pos +| 1u64;
+            field.caret_blink_ms = 0.0f32;
+            true
+        }
+    };
+    inserted
+
+    machine shift_right(
+        buffer: @mutable [u8],
+        write_index: u64,
+        stop_index: u64
+    )
+        terminates?
+    {
+        let should_shift: bool8 = write_index > stop_index && write_index < buffer.length;
+        match should_shift {
+            true -> {
+                buffer[write_index] = buffer[write_index -| 1u64];
+            },
+            false -> {}
+        };
+        transition should_shift {
+            true -> shift_right(buffer, write_index -| 1u64, stop_index),
+            false -> {}
+        }
+    }
+}
+
+public machine text_field_backspace(
+    field: @mutable TextFieldState
+) -> bool8
+    terminates?
+{
+    let cursor_pos: u64 = match field.cursor <= field.length {
+        true -> field.cursor,
+        false -> field.length
+    };
+    let removed: bool8 = match cursor_pos > 0u64 && field.length > 0u64 {
+        false -> false,
+        true -> {
+            let delete_index: u64 = cursor_pos -| 1u64;
+            shift_left(@mutable field.bytes[..], delete_index, field.length);
+            field.length = field.length -| 1u64;
+            field.cursor = delete_index;
+            field.caret_blink_ms = 0.0f32;
+            true
+        }
+    };
+    removed
+
+    machine shift_left(
+        buffer: @mutable [u8],
+        read_index: u64,
+        total_length: u64
+    )
+        terminates?
+    {
+        let next_index: u64 = read_index +| 1u64;
+        let should_shift: bool8 = read_index < buffer.length && next_index < total_length && next_index < buffer.length;
+        match should_shift {
+            true -> {
+                buffer[read_index] = buffer[next_index];
+            },
+            false -> {}
+        };
+        transition should_shift {
+            true -> shift_left(buffer, next_index, total_length),
+            false -> {}
+        }
+    }
+}
+
+public machine text_field_delete(
+    field: @mutable TextFieldState
+) -> bool8
+    terminates?
+{
+    let cursor_pos: u64 = match field.cursor <= field.length {
+        true -> field.cursor,
+        false -> field.length
+    };
+    let removed: bool8 = match cursor_pos < field.length && field.length > 0u64 {
+        false -> false,
+        true -> {
+            shift_left_del(@mutable field.bytes[..], cursor_pos, field.length);
+            field.length = field.length -| 1u64;
+            field.caret_blink_ms = 0.0f32;
+            true
+        }
+    };
+    removed
+
+    machine shift_left_del(
+        buffer: @mutable [u8],
+        read_index: u64,
+        total_length: u64
+    )
+        terminates?
+    {
+        let next_index: u64 = read_index +| 1u64;
+        let should_shift: bool8 = read_index < buffer.length && next_index < total_length && next_index < buffer.length;
+        match should_shift {
+            true -> {
+                buffer[read_index] = buffer[next_index];
+            },
+            false -> {}
+        };
+        transition should_shift {
+            true -> shift_left_del(buffer, next_index, total_length),
+            false -> {}
+        }
+    }
+}
+
+public machine text_field_handle_key(
+    field: @mutable TextFieldState,
+    key_code: u32,
+    char_code: u32
+) -> bool8
+    terminates?
+{
+    let handled: bool8 = match !field.focused {
+        true -> false,
+        false ->
+            match {
+                key_code == 8u32 -> text_field_backspace(field),
+                key_code == 46u32 -> text_field_delete(field),
+                key_code == 37u32 -> {
+                    match field.cursor > 0u64 {
+                        true -> {
+                            field.cursor = field.cursor -| 1u64;
+                            field.caret_blink_ms = 0.0f32;
+                        },
+                        false -> {}
+                    };
+                    true
+                },
+                key_code == 39u32 -> {
+                    match field.cursor < field.length {
+                        true -> {
+                            field.cursor = field.cursor +| 1u64;
+                            field.caret_blink_ms = 0.0f32;
+                        },
+                        false -> {}
+                    };
+                    true
+                },
+                key_code == 36u32 -> {
+                    field.cursor = 0u64;
+                    field.caret_blink_ms = 0.0f32;
+                    true
+                },
+                key_code == 35u32 -> {
+                    field.cursor = field.length;
+                    field.caret_blink_ms = 0.0f32;
+                    true
+                },
+                key_code == 27u32 -> {
+                    match field.length > 0u64 {
+                        true -> text_field_clear(field),
+                        false -> text_field_focus(field, false)
+                    };
+                    true
+                },
+                key_code == 13u32 -> {
+                    text_field_focus(field, false);
+                    true
+                },
+                char_code >= 32u32 && char_code <= 126u32 -> text_field_insert_char(field, char_code),
+                _ -> false
+            }
+    };
+    handled
+}
+
+public machine text_field_tick(
+    field: @mutable TextFieldState,
+    dt_ms: f32
+) {
+    match field.focused && dt_ms > 0.0f32 {
+        true -> {
+            let next_blink: f32 = field.caret_blink_ms + dt_ms;
+            field.caret_blink_ms = match next_blink >= 1060.0f32 {
+                true -> next_blink - 1060.0f32,
+                false -> next_blink
+            };
+        },
+        false -> {}
+    };
+}
+
+public machine text_field_caret_visible(
+    field: @TextFieldState
+) -> bool8 {
+    field.focused && field.caret_blink_ms < 530.0f32
+}
+
+machine ascii_lower(
+    byte_value: u8
+) -> u8 {
+    transition byte_value >= 65u8 && byte_value <= 90u8 {
+        true -> byte_value +| 32u8,
+        false -> byte_value
+    }
+}
+
+// Case-insensitive substring match against `candidate` (empty query always matches).
+public machine text_field_matches_ci(
+    field: @TextFieldState,
+    candidate: @[u8]
+) -> bool8
+    terminates?
+{
+    let query_len: u64 = match field.length <= field.bytes.length {
+        true -> field.length,
+        false -> field.bytes.length
+    };
+    let result: bool8 = match {
+        query_len == 0u64 -> true,
+        query_len > candidate.length -> false,
+        _ -> scan_start(@field.bytes[..query_len], candidate, 0u64)
+    };
+    result
+
+    machine match_at(
+        needle: @[u8],
+        haystack: @[u8],
+        start_offset: u64,
+        char_index: u64
+    ) -> bool8
+        terminates?
+    {
+        let in_bounds: bool8 = char_index < needle.length && start_offset +| char_index < haystack.length;
+        let equal_char: bool8 = match in_bounds {
+            true -> ascii_lower(needle[char_index]) == ascii_lower(haystack[start_offset +| char_index]),
+            false -> false
+        };
+        transition {
+            char_index >= needle.length -> true,
+            !equal_char -> false,
+            _ -> match_at(needle, haystack, start_offset, char_index +| 1u64)
+        }
+    }
+
+    machine scan_start(
+        needle: @[u8],
+        haystack: @[u8],
+        start_offset: u64
+    ) -> bool8
+        terminates?
+    {
+        let can_fit: bool8 = needle.length <= haystack.length && start_offset <= haystack.length -| needle.length;
+        let matched: bool8 = match can_fit {
+            true -> match_at(needle, haystack, start_offset, 0u64),
+            false -> false
+        };
+        transition {
+            matched -> true,
+            !can_fit -> false,
+            _ -> scan_start(needle, haystack, start_offset +| 1u64)
+        }
+    }
+}

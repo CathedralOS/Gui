@@ -424,13 +424,25 @@
     window.addEventListener('keydown', function (e) {
       unlockAudio();
       const kc = e.keyCode || e.which || 0;
-      if (kc === 32 || (kc >= 37 && kc <= 40) || kc === 9 || kc === 116 || kc === 120) e.preventDefault();
+      if (kc === 32 || (kc >= 37 && kc <= 40) || kc === 8 || kc === 9 || kc === 116 || kc === 120) e.preventDefault();
       if (typeof app.key === 'function') app.key(state, kc, e.repeat ? 1 : 0);
+      if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key && e.key.length === 1 && typeof app.key_char === 'function') {
+        const ch = e.key.charCodeAt(0);
+        if (ch >= 32 && ch <= 126) app.key_char(state, ch);
+      }
     });
     window.addEventListener('keyup', function (e) {
       const kc = e.keyCode || e.which || 0;
       if (typeof app.key_up === 'function') app.key_up(state, kc);
     });
+    function syncRouteHash() {
+      if (typeof app.set_route_hash !== 'function') return;
+      const h = (window.location.hash || '').toLowerCase();
+      const code = h === '#workbench' ? 1 : (h === '#bottom' ? 2 : 0);
+      app.set_route_hash(state, code);
+    }
+    syncRouteHash();
+    window.addEventListener('hashchange', syncRouteHash);
 
     // --- Drag & Drop File Syscall Bridge ---
     window.addEventListener('dragover', function (e) {
@@ -474,6 +486,20 @@
         if (ok && typeof app.rom_id_hash === 'function') await idbPut('sram:' + Number(app.rom_id_hash(state)), buf.slice(0, n));
         if (typeof app.host_notify === 'function') app.host_notify(state, 3, ok);
         return;
+      }
+      if (typeof app.begin_streamed_disc === 'function' && typeof app.disc_chunk_ptr === 'function' && typeof app.disc_chunk_cap === 'function' && typeof app.disc_commit_chunk === 'function') {
+        const chunkCap = Number(app.disc_chunk_cap(state)) || 262144;
+        const okStart = Number(app.begin_streamed_disc(state, file.size || buf.length));
+        if (okStart) {
+          for (let off = 0; off < buf.length; off += chunkCap) {
+            const take = Math.min(chunkCap, buf.length - off);
+            new Uint8Array(app.memory.buffer, Number(app.disc_chunk_ptr(state)), take).set(buf.subarray(off, off + take));
+            app.disc_commit_chunk(state, off, take);
+          }
+          if (typeof app.finish_streamed_disc === 'function') app.finish_streamed_disc(state);
+          if (typeof app.host_notify === 'function') app.host_notify(state, 1, 1);
+          return;
+        }
       }
       if (typeof app.rom_buf_ptr === 'function' && typeof app.load_rom === 'function') {
         const cap = Number(app.rom_buf_cap(state));
@@ -564,13 +590,15 @@
       }
       if (typeof BroadcastChannel !== 'function') return;
       if (linkChan) return;
-      linkChan = new BroadcastChannel('nostalgia-gba-link-v1');
+      const isGbcLink = typeof app.link_deliver_rx === 'function';
+      linkChan = new BroadcastChannel(isGbcLink ? 'nostalgia-gbc-link-v1' : 'nostalgia-gba-link-v1');
       linkChan.onmessage = function (ev) {
         const m = ev.data;
         if (!m || m.from === linkId) return;
         linkPeers[m.from] = performance.now();
-        if (m.kind === 'tx' && typeof app.link_complete === 'function') {
-          app.link_complete(state, myLinkSlot(), m.d0, m.d1, 0xffff, 0xffff);
+        if (m.kind === 'tx') {
+          if (typeof app.link_deliver_rx === 'function') app.link_deliver_rx(state, m.d0 & 0xff);
+          else if (typeof app.link_complete === 'function') app.link_complete(state, myLinkSlot(), m.d0, m.d1, 0xffff, 0xffff);
         }
       };
       linkChan.postMessage({ kind: 'hello', from: linkId });
@@ -661,12 +689,12 @@
       for (let guard = 0; guard < 8; guard++) {
         const act = Number(app.host_poll_action(state));
         if (act === 0) break;
-        if (act === 1) { pendingPickerMode = 'rom'; fileInput.accept = '.gba,.gb,.gbc,.zip'; fileInput.click(); }
+        if (act === 1) { pendingPickerMode = 'rom'; fileInput.accept = '.gba,.gb,.gbc,.nes,.sfc,.smc,.z64,.v64,.n64,.bin,.iso,.exe,.gcm,.rvz,.dol,.wbfs,.cdi,.gdi,.xbe,.zip'; fileInput.click(); }
         else if (act === 2) { pendingPickerMode = 'bios'; fileInput.accept = '.bin,.bios'; fileInput.click(); }
         else if (act === 3) { pendingPickerMode = 'sav'; fileInput.accept = '.sav,.srm,.eep,.fla'; fileInput.click(); }
         else if (act === 4 && typeof app.save_ram_ptr === 'function') {
           const n = Number(app.save_ram_len(state));
-          if (n > 0) triggerDownload(new Uint8Array(app.memory.buffer, Number(app.save_ram_ptr(state)), n).slice(), 'ags101.sav');
+          if (n > 0) triggerDownload(new Uint8Array(app.memory.buffer, Number(app.save_ram_ptr(state)), n).slice(), 'nostalgia.sav');
         }
         else if (act === 5 && typeof app.save_state === 'function') {
           const n = Number(app.save_state(state));
@@ -715,6 +743,9 @@
             const key = 'sram:' + (typeof app.rom_id_hash === 'function' ? Number(app.rom_id_hash(state)) : 0);
             idbPut(key, new Uint8Array(app.memory.buffer, Number(app.save_ram_ptr(state)), n).slice());
           }
+        }
+        else if (act === 15) {
+          window.open('https://github.com/CathedralOS/Omega', '_blank', 'noopener,noreferrer');
         }
       }
     }

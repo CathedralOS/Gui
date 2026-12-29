@@ -87,7 +87,7 @@ public machine scale_alpha(
 ) -> u32 {
     let a0: u32 = color & 255u32;
     let f: f32 = |geo|::clamp_f32(factor, 0.0f32, 1.0f32);
-    let a1: i32 = |geo|::f32_to_i32((a0 as f32) * f + 0.5f32);
+    let a1: i32 = |geo|::f32_to_i32(|geo|::u32_to_f32(a0) * f + 0.5f32);
     let a_clamped: u32 = |cv|::narrow_i32_to_u32_saturating(|geo|::clamp_i32(a1, 0, 255));
     (color & 0xFFFF_FF00u32) | a_clamped
 }
@@ -218,4 +218,41 @@ public machine theme_studio_dark(
         radius_lg: 14.0f32,
         radius_pill: 999.0f32
     }
+}
+
+// Nostalgia Twilight Studio theme matching the AGB-001 console aesthetic:
+// deep twilight-indigo frosted glass, soft lavender-cyan highlights, crisp white ink.
+public machine theme_nostalgia_night(
+) -> Theme {
+    Theme {
+        bg_canvas: rgba(11u32, 11u32, 33u32, 255u32),
+        panel_fill: rgba(23u32, 21u32, 41u32, 232u32),
+        panel_fill_end: rgba(17u32, 16u32, 34u32, 242u32),
+        glass_fill: rgba(24u32, 22u32, 46u32, 198u32),
+        glass_border: rgba(190u32, 178u32, 248u32, 90u32),
+        glass_blur: 1.0f32,
+        control_fill: rgba(30u32, 27u32, 56u32, 218u32),
+        control_hover: rgba(57u32, 50u32, 90u32, 238u32),
+        control_active: rgba(68u32, 58u32, 110u32, 244u32),
+        control_border: rgba(168u32, 156u32, 230u32, 76u32),
+        accent_fill: rgba(200u32, 182u32, 255u32, 245u32),
+        accent_border: rgba(108u32, 232u32, 244u32, 225u32),
+        accent_text: rgba(12u32, 16u32, 34u32, 255u32),
+        warm_fill: rgba(192u32, 128u32, 54u32, 232u32),
+        warm_border: rgba(255u32, 196u32, 148u32, 228u32),
+        text_primary: rgba(234u32, 246u32, 255u32, 255u32),
+        text_secondary: rgba(184u32, 184u32, 215u32, 255u32),
+        text_muted: rgba(142u32, 140u32, 176u32, 255u32),
+        shadow_rgba: rgba(4u32, 4u32, 14u32, 168u32),
+        radius_sm: 7.0f32,
+        radius_md: 11.0f32,
+        radius_lg: 15.0f32,
+        radius_pill: 999.0f32
+    }
+}
+
+public machine scrim_box(
+    scrim_rgba: u32
+) -> BoxStyle {
+    solid_box(scrim_rgba, 0.0f32)
 }
