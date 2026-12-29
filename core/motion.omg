@@ -1,0 +1,333 @@
+// Pure freestanding motion physics:
+//   - Caller-owned POD damped harmonic Springs (interruptible mid-flight)
+//   - Eased Tweens (linear, cubic out, cubic in-out, expo out, back out)
+//   - Scroll Momentum + rubber-band bounds
+//   - `instant: bool8` reduced-motion support returning `settled: bool8` so apps stop ticking when idle.
+
+public const EASE_LINEAR: u32 = 0u32;
+public const EASE_OUT_CUBIC: u32 = 1u32;
+public const EASE_IN_OUT_CUBIC: u32 = 2u32;
+public const EASE_OUT_EXPO: u32 = 3u32;
+public const EASE_OUT_BACK: u32 = 4u32;
+
+public data Spring [copy] {
+    value: f32;
+    velocity: f32;
+    stiffness: f32;
+    damping: f32;
+    epsilon: f32;
+}
+
+public data Tween [copy] {
+    from: f32;
+    to: f32;
+    elapsed_ms: f32;
+    duration_ms: f32;
+    ease_kind: u32;
+    value: f32;
+}
+
+public data ScrollMomentum [copy] {
+    offset: f32;
+    velocity: f32;
+    min_val: f32;
+    max_val: f32;
+    friction: f32;
+    rubber_stiffness: f32;
+}
+
+machine abs_f32(
+    x: f32
+) -> f32 {
+    transition x < 0.0f32 {
+        true -> 0.0f32 - x,
+        false -> x
+    }
+}
+
+machine clamp_01(
+    t: f32
+) -> f32 {
+    transition {
+        t <= 0.0f32 -> 0.0f32,
+        t >= 1.0f32 -> 1.0f32,
+        _ -> t
+    }
+}
+
+public machine spring_default(
+    initial: f32
+) -> Spring {
+    Spring {
+        value: initial,
+        velocity: 0.0f32,
+        stiffness: 320.0f32,
+        damping: 28.0f32,
+        epsilon: 0.001f32
+    }
+}
+
+public machine spring_snappy(
+    initial: f32
+) -> Spring {
+    Spring {
+        value: initial,
+        velocity: 0.0f32,
+        stiffness: 460.0f32,
+        damping: 34.0f32,
+        epsilon: 0.001f32
+    }
+}
+
+public machine spring_gentle(
+    initial: f32
+) -> Spring {
+    Spring {
+        value: initial,
+        velocity: 0.0f32,
+        stiffness: 180.0f32,
+        damping: 22.0f32,
+        epsilon: 0.001f32
+    }
+}
+
+public machine spring_custom(
+    initial: f32,
+    stiffness: f32,
+    damping: f32,
+    epsilon: f32
+) -> Spring {
+    Spring {
+        value: initial,
+        velocity: 0.0f32,
+        stiffness: stiffness,
+        damping: damping,
+        epsilon: epsilon
+    }
+}
+
+// Semi-implicit Euler spring integration in fixed <=4ms substeps so high stiffness never explodes.
+machine spring_substeps(
+    s: @mutable Spring,
+    target: f32,
+    rem_sec: f32,
+    budget: u32
+)
+    terminates by budget
+{
+    let active: bool8 = budget > 0u32 && rem_sec > 0.00001f32;
+    let step: f32 = match rem_sec > 0.004f32 {
+        true -> 0.004f32,
+        false -> rem_sec
+    };
+    match active {
+        true -> {
+            let disp: f32 = s.value - target;
+            let accel: f32 = (0.0f32 - s.stiffness) * disp - s.damping * s.velocity;
+            s.velocity = s.velocity + accel * step;
+            s.value = s.value + s.velocity * step;
+        },
+        false -> {}
+    };
+    transition active {
+        true -> spring_substeps(s, target, rem_sec - step, budget - 1u32),
+        false -> {}
+    }
+}
+
+// Advances the spring toward `target`. Returns `true` when settled.
+public machine step_spring(
+    s: @mutable Spring,
+    target: f32,
+    dt_ms: f32,
+    instant: bool8
+) -> bool8
+    terminates?
+{
+    let eps: f32 = match s.epsilon > 0.0f32 {
+        true -> s.epsilon,
+        false -> 0.001f32
+    };
+    let settled: bool8 = match instant {
+        true -> {
+            s.value = target;
+            s.velocity = 0.0f32;
+            true
+        },
+        false -> {
+            let clamped_ms: f32 = match {
+                dt_ms <= 0.0f32 -> 0.0f32,
+                dt_ms > 100.0f32 -> 100.0f32,
+                _ -> dt_ms
+            };
+            spring_substeps(s, target, clamped_ms * 0.001f32, 26u32);
+            let done: bool8 = abs_f32(s.value - target) <= eps && abs_f32(s.velocity) <= eps * 10.0f32;
+            match done {
+                true -> {
+                    s.value = target;
+                    s.velocity = 0.0f32;
+                },
+                false -> {}
+            };
+            done
+        }
+    };
+    settled
+}
+
+public machine ease(
+    kind: u32,
+    raw_t: f32
+) -> f32 {
+    let t: f32 = clamp_01(raw_t);
+    let inv: f32 = 1.0f32 - t;
+    let out: f32 = match {
+        kind == EASE_OUT_CUBIC -> 1.0f32 - inv * inv * inv,
+        kind == EASE_IN_OUT_CUBIC ->
+            match t < 0.5f32 {
+                true -> 4.0f32 * t * t * t,
+                false -> 1.0f32 - 4.0f32 * inv * inv * inv
+            },
+        kind == EASE_OUT_EXPO -> {
+            // Smooth 5th-order polynomial approximation of 1 - 2^(-10t), zero libm needed.
+            let inv2: f32 = inv * inv;
+            let inv4: f32 = inv2 * inv2;
+            1.0f32 - inv4 * inv
+        },
+        kind == EASE_OUT_BACK -> {
+            let c1: f32 = 1.70158f32;
+            let c3: f32 = c1 + 1.0f32;
+            let u: f32 = t - 1.0f32;
+            1.0f32 + c3 * u * u * u + c1 * u * u
+        },
+        _ -> t
+    };
+    out
+}
+
+public machine tween_start(
+    from: f32,
+    to: f32,
+    duration_ms: f32,
+    ease_kind: u32
+) -> Tween {
+    Tween {
+        from: from,
+        to: to,
+        elapsed_ms: 0.0f32,
+        duration_ms: duration_ms,
+        ease_kind: ease_kind,
+        value: from
+    }
+}
+
+// Advances tween; returns `true` when settled.
+public machine step_tween(
+    tw: @mutable Tween,
+    dt_ms: f32,
+    instant: bool8
+) -> bool8 {
+    let done: bool8 = match instant || tw.duration_ms <= 0.0f32 {
+        true -> {
+            tw.elapsed_ms = tw.duration_ms;
+            tw.value = tw.to;
+            true
+        },
+        false -> {
+            let step: f32 = match dt_ms > 0.0f32 {
+                true -> dt_ms,
+                false -> 0.0f32
+            };
+            let next_e: f32 = tw.elapsed_ms + step;
+            let finished: bool8 = next_e >= tw.duration_ms;
+            tw.elapsed_ms = match finished {
+                true -> tw.duration_ms,
+                false -> next_e
+            };
+            let e: f32 = ease(tw.ease_kind, tw.elapsed_ms / tw.duration_ms);
+            tw.value = tw.from + (tw.to - tw.from) * e;
+            finished
+        }
+    };
+    done
+}
+
+public machine scroll_momentum_init(
+    min_val: f32,
+    max_val: f32
+) -> ScrollMomentum {
+    ScrollMomentum {
+        offset: min_val,
+        velocity: 0.0f32,
+        min_val: min_val,
+        max_val: max_val,
+        friction: 8.5f32,
+        rubber_stiffness: 180.0f32
+    }
+}
+
+public machine scroll_impulse(
+    m: @mutable ScrollMomentum,
+    delta_px_per_sec: f32
+) {
+    m.velocity = m.velocity + delta_px_per_sec;
+}
+
+// Advances scroll momentum with soft rubber-band clamping. Returns `true` when settled.
+public machine step_scroll_momentum(
+    m: @mutable ScrollMomentum,
+    dt_ms: f32,
+    instant: bool8
+) -> bool8 {
+    let hi: f32 = match m.max_val < m.min_val {
+        true -> m.min_val,
+        false -> m.max_val
+    };
+    let settled: bool8 = match instant {
+        true -> {
+            m.offset = match {
+                m.offset < m.min_val -> m.min_val,
+                m.offset > hi -> hi,
+                _ -> m.offset
+            };
+            m.velocity = 0.0f32;
+            true
+        },
+        false -> {
+            let dt: f32 = match {
+                dt_ms <= 0.0f32 -> 0.0f32,
+                dt_ms > 50.0f32 -> 0.05f32,
+                _ -> dt_ms * 0.001f32
+            };
+            let out_disp: f32 = match {
+                m.offset < m.min_val -> m.offset - m.min_val,
+                m.offset > hi -> m.offset - hi,
+                _ -> 0.0f32
+            };
+            let damp: f32 = 1.0f32 - m.friction * dt;
+            let damp_c: f32 = match damp < 0.0f32 {
+                true -> 0.0f32,
+                false -> damp
+            };
+            let pull: f32 = (0.0f32 - m.rubber_stiffness) * out_disp * dt;
+            m.velocity = m.velocity * damp_c + pull;
+            m.offset = m.offset + m.velocity * dt;
+            let in_bounds: bool8 = abs_f32(out_disp) < 0.25f32;
+            let slow: bool8 = abs_f32(m.velocity) < 1.5f32;
+            let done: bool8 = in_bounds && slow;
+            match done {
+                true -> {
+                    m.offset = match {
+                        m.offset < m.min_val -> m.min_val,
+                        m.offset > hi -> hi,
+                        _ -> m.offset
+                    };
+                    m.velocity = 0.0f32;
+                },
+                false -> {}
+            };
+            done
+        }
+    };
+    settled
+}

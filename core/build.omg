@@ -1,0 +1,6 @@
+// Pure freestanding GUI core (reaches none; zero GPU, OS, window, heap, or font dependencies).
+machine build(
+    builder: @mutable BuildPlan
+) {
+    builder.product = BuildProduct::Package { name: "gui_core" };
+}

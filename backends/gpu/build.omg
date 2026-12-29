@@ -1,0 +1,20 @@
+// Metal GPU backend for `gui_scene` 24-word Display Lists via CathedralOS/Gpu.
+// Implements Dual-Kawase frosted-glass backdrop blur, analytic Gaussian rounded-box
+// shadows, per-corner SDF rounded boxes + 1px borders, and Scribe+Vector atlas rendering.
+use {omega}/build/dependency.omg;
+use {omega}/language/core/authority/native_execution_authority.omg as native_exec;
+use {omega}/language/core/memory/unsafe.omg;
+
+machine build(
+    builder: @mutable BuildPlan
+) {
+    builder.product = BuildProduct::Package { name: "gui_backend_gpu" };
+    Build::enable_unsafe::<|unsafe|::ForeignCodeExecution>(builder);
+    let gpu_services: [BoundaryServiceReference; 2] = [
+        Build::service::<|native_exec|::NativeImageLoad>(builder),
+        Build::service::<|unsafe|::ForeignCodeExecution>(builder)
+    ];
+    _ = Build::dependency(builder, |dependency|::from_source(Source::Path { location: "../../core" }));
+    _ = Build::dependency(builder, |dependency|::from_source(Source::Path { location: "../../scene" }));
+    _ = |dependency|::add(builder, |dependency|::from_source(Source::Path { location: "../../../Gpu/source" }), @gpu_services[..]);
+}

@@ -1,0 +1,481 @@
+// Pure freestanding 2D geometry, subpixel rectangles, insets, 2D affine transforms, and explicit damage.
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/numeric/numeric_conversion.omg as cv;
+use {omega}/language/core/numeric/numeric_policy.omg;
+
+public data Point [copy] {
+    x: i32;
+    y: i32;
+}
+
+public data PointF [copy] {
+    x: f32;
+    y: f32;
+}
+
+public data Size [copy] {
+    w: i32;
+    h: i32;
+}
+
+public data SizeF [copy] {
+    w: f32;
+    h: f32;
+}
+
+public data Insets [copy] {
+    left: i32;
+    top: i32;
+    right: i32;
+    bottom: i32;
+}
+
+// Integer half-open device rectangle `[x, x+w) x [y, y+h)`.
+public data Rect [copy] {
+    x: i32;
+    y: i32;
+    w: i32;
+    h: i32;
+}
+
+// Subpixel floating-point rectangle for silky spring/HiDPI positioning.
+public data RectF [copy] {
+    x: f32;
+    y: f32;
+    w: f32;
+    h: f32;
+}
+
+// 2D affine transform `[a c tx; b d ty; 0 0 1]`.
+public data Transform2D [copy] {
+    a: f32;
+    b: f32;
+    c: f32;
+    d: f32;
+    tx: f32;
+    ty: f32;
+}
+
+public machine max_i32(
+    a: i32,
+    b: i32
+) -> i32 {
+    transition a > b {
+        true -> a,
+        false -> b
+    }
+}
+
+public machine min_i32(
+    a: i32,
+    b: i32
+) -> i32 {
+    transition a < b {
+        true -> a,
+        false -> b
+    }
+}
+
+public machine clamp_i32(
+    v: i32,
+    lo: i32,
+    hi: i32
+) -> i32 {
+    let hi_clamped: i32 = match hi < lo {
+        true -> lo,
+        false -> hi
+    };
+    transition {
+        v < lo -> lo,
+        v > hi_clamped -> hi_clamped,
+        _ -> v
+    }
+}
+
+public machine add_i32(
+    a: i32,
+    b: i32
+) -> i32 {
+    |cv|::narrow_i64_to_i32_saturating((a as i64) + (b as i64))
+}
+
+public machine sub_i32(
+    a: i32,
+    b: i32
+) -> i32 {
+    |cv|::narrow_i64_to_i32_saturating((a as i64) - (b as i64))
+}
+
+public machine f32_to_i32(
+    v: f32
+) -> i32 {
+    let sat: i32 in |numeric_policy|::Saturating = |floats|::I32::from_f32(v);
+    sat as - |numeric_policy|::Saturating
+}
+
+public machine i32_to_f32(
+    v: i32
+) -> f32 {
+    |floats|::F32::from_i32(v)
+}
+
+public machine u32_to_f32(
+    v: u32
+) -> f32 {
+    |floats|::F32::from_i32(|cv|::narrow_u32_to_i32_saturating(v))
+}
+
+public machine clamp_f32(
+    v: f32,
+    lo: f32,
+    hi: f32
+) -> f32 {
+    transition {
+        v < lo -> lo,
+        v > hi -> hi,
+        _ -> v
+    }
+}
+
+public machine rect(
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32
+) -> Rect {
+    Rect { x: x, y: y, w: max_i32(0, w), h: max_i32(0, h) }
+}
+
+public machine rect_f(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32
+) -> RectF {
+    let cw: f32 = match w > 0.0f32 {
+        true -> w,
+        false -> 0.0f32
+    };
+    let ch: f32 = match h > 0.0f32 {
+        true -> h,
+        false -> 0.0f32
+    };
+    RectF { x: x, y: y, w: cw, h: ch }
+}
+
+public machine to_rect_f(
+    r: Rect
+) -> RectF {
+    RectF {
+        x: i32_to_f32(r.x),
+        y: i32_to_f32(r.y),
+        w: i32_to_f32(r.w),
+        h: i32_to_f32(r.h)
+    }
+}
+
+public machine to_rect(
+    r: RectF
+) -> Rect {
+    rect(f32_to_i32(r.x), f32_to_i32(r.y), f32_to_i32(r.w), f32_to_i32(r.h))
+}
+
+public machine insets_all(
+    v: i32
+) -> Insets {
+    Insets { left: v, top: v, right: v, bottom: v }
+}
+
+public machine insets_xy(
+    x: i32,
+    y: i32
+) -> Insets {
+    Insets { left: x, top: y, right: x, bottom: y }
+}
+
+public machine right(
+    area: Rect
+) -> i32 {
+    add_i32(area.x, area.w)
+}
+
+public machine bottom(
+    area: Rect
+) -> i32 {
+    add_i32(area.y, area.h)
+}
+
+public machine contains(
+    area: Rect,
+    x: i32,
+    y: i32
+) -> bool8 {
+    x >= area.x && y >= area.y && x < right(area) && y < bottom(area)
+}
+
+public machine contains_f(
+    area: RectF,
+    x: f32,
+    y: f32
+) -> bool8 {
+    x >= area.x && y >= area.y && x < area.x + area.w && y < area.y + area.h
+}
+
+public machine intersect(
+    a: Rect,
+    b: Rect
+) -> Rect {
+    let x: i32 = max_i32(a.x, b.x);
+    let y: i32 = max_i32(a.y, b.y);
+    rect(x, y, sub_i32(min_i32(right(a), right(b)), x), sub_i32(min_i32(bottom(a), bottom(b)), y))
+}
+
+public machine intersect_f(
+    a: RectF,
+    b: RectF
+) -> RectF {
+    let x0: f32 = match a.x > b.x {
+        true -> a.x,
+        false -> b.x
+    };
+    let y0: f32 = match a.y > b.y {
+        true -> a.y,
+        false -> b.y
+    };
+    let ar: f32 = a.x + a.w;
+    let br: f32 = b.x + b.w;
+    let ab: f32 = a.y + a.h;
+    let bb: f32 = b.y + b.h;
+    let x1: f32 = match ar < br {
+        true -> ar,
+        false -> br
+    };
+    let y1: f32 = match ab < bb {
+        true -> ab,
+        false -> bb
+    };
+    rect_f(x0, y0, x1 - x0, y1 - y0)
+}
+
+public machine inset(
+    area: Rect,
+    dx: i32,
+    dy: i32
+) -> Rect {
+    let x: i32 = add_i32(area.x, dx);
+    let y: i32 = add_i32(area.y, dy);
+    rect(x, y, sub_i32(sub_i32(right(area), x), dx), sub_i32(sub_i32(bottom(area), y), dy))
+}
+
+public machine inset4(
+    area: Rect,
+    pad: Insets
+) -> Rect {
+    let x: i32 = add_i32(area.x, pad.left);
+    let y: i32 = add_i32(area.y, pad.top);
+    let r: i32 = sub_i32(right(area), pad.right);
+    let b: i32 = sub_i32(bottom(area), pad.bottom);
+    rect(x, y, sub_i32(r, x), sub_i32(b, y))
+}
+
+public machine offset(
+    area: Rect,
+    dx: i32,
+    dy: i32
+) -> Rect {
+    Rect {
+        x: add_i32(area.x, dx),
+        y: add_i32(area.y, dy),
+        w: area.w,
+        h: area.h
+    }
+}
+
+public machine cover(
+    a: Rect,
+    b: Rect
+) -> Rect {
+    let x: i32 = min_i32(a.x, b.x);
+    let y: i32 = min_i32(a.y, b.y);
+    let r: i32 = max_i32(right(a), right(b));
+    let bot: i32 = max_i32(bottom(a), bottom(b));
+    rect(x, y, sub_i32(r, x), sub_i32(bot, y))
+}
+
+public machine identity_transform(
+) -> Transform2D {
+    Transform2D {
+        a: 1.0f32,
+        b: 0.0f32,
+        c: 0.0f32,
+        d: 1.0f32,
+        tx: 0.0f32,
+        ty: 0.0f32
+    }
+}
+
+public machine translate_transform(
+    tx: f32,
+    ty: f32
+) -> Transform2D {
+    Transform2D { a: 1.0f32, b: 0.0f32, c: 0.0f32, d: 1.0f32, tx: tx, ty: ty }
+}
+
+public machine scale_transform(
+    sx: f32,
+    sy: f32
+) -> Transform2D {
+    Transform2D { a: sx, b: 0.0f32, c: 0.0f32, d: sy, tx: 0.0f32, ty: 0.0f32 }
+}
+
+public machine apply_point(
+    t: Transform2D,
+    p: PointF
+) -> PointF {
+    PointF {
+        x: t.a * p.x + t.c * p.y + t.tx,
+        y: t.b * p.x + t.d * p.y + t.ty
+    }
+}
+
+public machine compose_transform(
+    outer: Transform2D,
+    inner: Transform2D
+) -> Transform2D {
+    Transform2D {
+        a: outer.a * inner.a + outer.c * inner.b,
+        b: outer.b * inner.a + outer.d * inner.b,
+        c: outer.a * inner.c + outer.c * inner.d,
+        d: outer.b * inner.c + outer.d * inner.d,
+        tx: outer.a * inner.tx + outer.c * inner.ty + outer.tx,
+        ty: outer.b * inner.tx + outer.d * inner.ty + outer.ty
+    }
+}
+
+// Explicit caller-owned disjoint damage region accumulator.
+public data Damage {
+    viewport: Rect;
+    count: u64;
+    fallback: bool8;
+    combined: Rect;
+}
+
+public machine damage_begin(
+    viewport: Rect
+) -> Damage {
+    Damage { viewport: viewport, .. }
+}
+
+machine joins(
+    a: Rect,
+    b: Rect
+) -> bool8 {
+    let common: Rect = intersect(a, b);
+    (common.w > 0 && common.h > 0) || (a.y == b.y && a.h == b.h && (right(a) == b.x || right(b) == a.x)) || (a.x == b.x && a.w == b.w && (bottom(a) == b.y
+        || bottom(b) == a.y))
+}
+
+machine damage_insert(
+    damage: @mutable Damage,
+    storage: @mutable [Rect],
+    area: Rect,
+    pos: u64
+)
+    terminates?
+{
+    let count: u64 = damage.count;
+    let do_check: bool8 = count <= storage.length && pos < count && pos < storage.length;
+    match !do_check {
+        true ->
+            match count < storage.length {
+                true -> {
+                    storage[count] = area;
+                    damage.count = count + 1u64;
+                },
+                false -> {
+                    damage.fallback = true;
+                    damage.count = 1u64;
+                }
+            },
+        false -> {}
+    };
+    transition do_check {
+        true -> damage_check(damage, storage, area, pos, count),
+        false -> {}
+    }
+}
+
+machine damage_check(
+    damage: @mutable Damage,
+    storage: @mutable [Rect],
+    area: Rect,
+    pos: u64,
+    count: u64
+)
+    requires pos < count && count <= storage.length && pos < storage.length
+    terminates?
+{
+    let other: Rect = storage[pos];
+    let merge: bool8 = joins(area, other);
+    let next: Rect = match merge {
+        true -> {
+            storage[pos] = storage[count - 1u64];
+            damage.count = count - 1u64;
+            cover(area, other)
+        },
+        false -> area
+    };
+    transition merge {
+        true -> damage_insert(damage, storage, next, 0u64),
+        false -> damage_insert(damage, storage, next, pos + 1u64)
+    }
+}
+
+public machine damage_add(
+    damage: @mutable Damage,
+    storage: @mutable [Rect],
+    area: Rect
+)
+    terminates?
+{
+    let clipped: Rect = intersect(damage.viewport, area);
+    match clipped.w > 0 && clipped.h > 0 {
+        true -> {
+            damage.combined = match damage.count == 0u64 {
+                true -> clipped,
+                false -> cover(damage.combined, clipped)
+            };
+            match !damage.fallback {
+                true -> damage_insert(damage, storage, clipped, 0u64),
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+}
+
+public machine damage_moved(
+    damage: @mutable Damage,
+    storage: @mutable [Rect],
+    old: Rect,
+    next: Rect
+)
+    terminates?
+{
+    damage_add(damage, storage, old);
+    damage_add(damage, storage, next);
+}
+
+public machine damage_region(
+    damage: @Damage,
+    storage: @[Rect],
+    index: u64
+) -> Rect {
+    let result: Rect = match {
+        index >= damage.count -> Rect { .. },
+        damage.fallback -> damage.combined,
+        index < storage.length -> storage[index],
+        _ -> Rect { .. }
+    };
+    result
+}

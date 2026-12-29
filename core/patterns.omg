@@ -1,0 +1,243 @@
+// Pure headless interaction patterns — ZERO visual or styling opinions.
+// Apps pair these tiny state machines with their own `gui_scene` presentation.
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/numeric/numeric_conversion.omg as cv;
+use geometry.omg as geo;
+use interaction.omg as inter;
+use motion.omg as mot;
+
+// ----------------------------------------------------------------------------
+// 1. ValueDrag: continuous/discrete slider, knob, or splitter scrub
+// ----------------------------------------------------------------------------
+
+public data ValueDragResult [copy] {
+    value: i32;
+    changed: bool8;
+    hovered: bool8;
+    active: bool8;
+    focused: bool8;
+}
+
+public machine step_value_drag(
+    ui: @|inter|::Ui,
+    slot: @|inter|::Slot,
+    track_rect: |geo|::Rect,
+    cur_value: i32,
+    min_val: i32,
+    max_val: i32,
+    step_key: i32,
+    horizontal: bool8
+) -> ValueDragResult {
+    let resp: |inter|::Response = |inter|::response(ui, slot);
+    let span_val: i32 = |geo|::max_i32(1, |geo|::sub_i32(max_val, min_val));
+    let span_px: i32 = match horizontal {
+        true -> |geo|::max_i32(1, track_rect.w),
+        false -> |geo|::max_i32(1, track_rect.h)
+    };
+    let pointer_active: bool8 = resp.pressed || resp.dragged;
+    let next_val: i32 = match {
+        pointer_active -> {
+            let rel: i32 = match horizontal {
+                true -> |geo|::sub_i32(ui.input.x, track_rect.x),
+                false -> |geo|::sub_i32(|geo|::bottom(track_rect), ui.input.y)
+            };
+            let clamped_px: i32 = |geo|::clamp_i32(rel, 0, span_px);
+            let mapped: i64 = match span_px > 0 {
+                true -> (min_val as i64) +| ((((clamped_px as i64) *| (span_val as i64)) +| ((span_px / 2) as i64)) / (span_px as i64)),
+                false -> min_val as i64
+            };
+            |geo|::clamp_i32(|cv|::narrow_i64_to_i32_saturating(mapped), min_val, max_val)
+        },
+        resp.focused && ui.input.key_code == 37u32 -> |geo|::clamp_i32(|geo|::sub_i32(cur_value, step_key), min_val, max_val),
+        resp.focused && ui.input.key_code == 39u32 -> |geo|::clamp_i32(|geo|::add_i32(cur_value, step_key), min_val, max_val),
+        _ -> cur_value
+    };
+    ValueDragResult {
+        value: next_val,
+        changed: next_val != cur_value,
+        hovered: resp.hovered,
+        active: pointer_active,
+        focused: resp.focused
+    }
+}
+
+public machine value_fraction(
+    value: i32,
+    min_val: i32,
+    max_val: i32
+) -> f32 {
+    let clamped: i32 = |geo|::clamp_i32(value, min_val, max_val);
+    let fmin: f32 = |geo|::i32_to_f32(min_val);
+    let fmax: f32 = |geo|::i32_to_f32(max_val);
+    let span: f32 = fmax - fmin;
+    let f: f32 = match span > 0.0f32 {
+        true -> (|geo|::i32_to_f32(clamped) - fmin) / span,
+        false -> 0.0f32
+    };
+    |geo|::clamp_f32(f, 0.0f32, 1.0f32)
+}
+
+// ----------------------------------------------------------------------------
+// 2. OverlayState: popover / modal open-toggle + outside-click + Esc + spring
+// ----------------------------------------------------------------------------
+
+public data OverlayState [copy] {
+    open: bool8;
+    progress: |mot|::Spring;
+}
+
+public machine overlay_init(
+) -> OverlayState {
+    OverlayState { open: false, progress: |mot|::spring_snappy(0.0f32) }
+}
+
+public machine overlay_toggle(
+    ov: @mutable OverlayState
+) {
+    ov.open = !ov.open;
+}
+
+public machine overlay_set(
+    ov: @mutable OverlayState,
+    open: bool8
+) {
+    ov.open = open;
+}
+
+// Dismisses when Esc (`cancel`) is pressed or a fresh pointer press lands outside both
+// `panel_rect` and `anchor_rect`.
+public machine overlay_check_dismiss(
+    ov: @mutable OverlayState,
+    ui: @|inter|::Ui,
+    panel_rect: |geo|::Rect,
+    anchor_rect: |geo|::Rect
+) -> bool8 {
+    let dismiss: bool8 = ov.open && (ui.input.cancel || (|inter|::pointer_just_pressed(ui) && !|geo|::contains (panel_rect, ui.input.x, ui.input.y)
+        && !|geo|::contains (anchor_rect, ui.input.x, ui.input.y)));
+    match dismiss {
+        true -> {
+            ov.open = false;
+        },
+        false -> {}
+    };
+    dismiss
+}
+
+public machine overlay_tick(
+    ov: @mutable OverlayState,
+    dt_ms: f32,
+    instant: bool8
+) -> bool8
+    terminates?
+{
+    let target: f32 = match ov.open {
+        true -> 1.0f32,
+        false -> 0.0f32
+    };
+    |mot|::step_spring(@mutable ov.progress, target, dt_ms, instant)
+}
+
+public machine overlay_visible(
+    ov: @OverlayState
+) -> bool8 {
+    ov.open || ov.progress.value > 0.01f32
+}
+
+// ----------------------------------------------------------------------------
+// 3. ToastState: timed notification banner with smooth spring opacity
+// ----------------------------------------------------------------------------
+
+public data ToastState {
+    text: [u8; 64];
+    len: u64;
+    remaining_ms: f32;
+    alpha: |mot|::Spring;
+}
+
+public machine toast_init(
+) -> ToastState {
+    ToastState { alpha: |mot|::spring_snappy(0.0f32), .. }
+}
+
+public machine toast_show(
+    t: @mutable ToastState,
+    msg: @[u8],
+    duration_ms: f32
+) {
+    let n: u64 = match msg.length <= t.text.length {
+        true -> msg.length,
+        false -> t.text.length
+    };
+    _ = |slice|::copy_range::<u8>(msg, @mutable t.text[..], 0u64, 0u64, n);
+    t.len = n;
+    t.remaining_ms = match duration_ms > 0.0f32 {
+        true -> duration_ms,
+        false -> 1800.0f32
+    };
+}
+
+// Advances toast timer & opacity spring. Returns `true` when idle/settled.
+public machine toast_tick(
+    t: @mutable ToastState,
+    dt_ms: f32,
+    instant: bool8
+) -> bool8
+    terminates?
+{
+    let step: f32 = match dt_ms > 0.0f32 {
+        true -> dt_ms,
+        false -> 0.0f32
+    };
+    match t.remaining_ms > 0.0f32 {
+        true -> {
+            t.remaining_ms = match t.remaining_ms > step {
+                true -> t.remaining_ms - step,
+                false -> 0.0f32
+            };
+        },
+        false -> {}
+    };
+    let target: f32 = match t.remaining_ms > 0.0f32 && t.len > 0u64 {
+        true -> 1.0f32,
+        false -> 0.0f32
+    };
+    let settled: bool8 = |mot|::step_spring(@mutable t.alpha, target, dt_ms, instant);
+    settled && t.remaining_ms <= 0.0f32
+}
+
+public machine toast_visible(
+    t: @ToastState
+) -> bool8 {
+    t.len > 0u64 && (t.remaining_ms > 0.0f32 || t.alpha.value > 0.01f32)
+}
+
+// ----------------------------------------------------------------------------
+// 4. ListSelection: keyboard Up/Down + click selection state for virtualized lists
+// ----------------------------------------------------------------------------
+
+public data ListSelection [copy] {
+    selected: u64;
+    count: u64;
+}
+
+public machine list_select_step(
+    sel: @mutable ListSelection,
+    ui: @|inter|::Ui,
+    focused: bool8
+) -> bool8 {
+    let prev: u64 = sel.selected;
+    match focused && sel.count > 0u64 {
+        true ->
+            match {
+                ui.input.key_code == 38u32 && sel.selected > 0u64 -> {
+                    sel.selected = sel.selected - 1u64;
+                },
+                ui.input.key_code == 40u32 && sel.selected + 1u64 < sel.count -> {
+                    sel.selected = sel.selected + 1u64;
+                },
+                _ -> {}
+            },
+        false -> {}
+    };
+    sel.selected != prev
+}

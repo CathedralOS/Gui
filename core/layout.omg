@@ -1,0 +1,986 @@
+// Pure freestanding layout engine:
+//   1. Flat-arena Constraint / Flex / Grid / Stack / Weighted-Split solver (`[BoxSpec] -> [Rect]`)
+//   2. Anchored Overlay / Popover edge-flip and viewport-clamping solver (`place_overlay`)
+//   3. Virtualized 64-bit scroll row windowing (`Scroll`, `Rows`, `scroll_rows`)
+// Zero colors, zero fonts, zero GPU handles, zero heap allocation (`reaches none`).
+use {omega}/language/core/numeric/numeric_conversion.omg as cv;
+use geometry.omg as geo;
+
+// Container layout axes.
+public const AXIS_ROW: u32 = 0u32;
+public const AXIS_COL: u32 = 1u32;
+public const AXIS_STACK: u32 = 2u32;
+public const AXIS_GRID: u32 = 3u32;
+
+// Sizing modes along width and height.
+public const SIZE_FIXED: u32 = 0u32;
+public const SIZE_HUG: u32 = 1u32;
+public const SIZE_GROW: u32 = 2u32;
+public const SIZE_PERCENT: u32 = 3u32;
+
+// Cross-axis alignment.
+public const ALIGN_START: u32 = 0u32;
+public const ALIGN_CENTER: u32 = 1u32;
+public const ALIGN_END: u32 = 2u32;
+public const ALIGN_STRETCH: u32 = 3u32;
+
+// Main-axis justification.
+public const JUSTIFY_START: u32 = 0u32;
+public const JUSTIFY_CENTER: u32 = 1u32;
+public const JUSTIFY_END: u32 = 2u32;
+public const JUSTIFY_BETWEEN: u32 = 3u32;
+
+// Overlay preferred anchor edges.
+public const EDGE_TOP: u32 = 0u32;
+public const EDGE_BOTTOM: u32 = 1u32;
+public const EDGE_LEFT: u32 = 2u32;
+public const EDGE_RIGHT: u32 = 3u32;
+
+public const NO_NODE: u32 = 0xFFFF_FFFFu32;
+
+public data SizeSpec [copy] {
+    kind: u32;
+    value: i32;
+    min_px: i32;
+    max_px: i32;
+}
+
+public machine size_fixed(
+    px: i32
+) -> SizeSpec {
+    let v: i32 = |geo|::max_i32(0, px);
+    SizeSpec { kind: SIZE_FIXED, value: v, min_px: v, max_px: v }
+}
+
+public machine size_hug(
+    intrinsic_px: i32
+) -> SizeSpec {
+    SizeSpec {
+        kind: SIZE_HUG,
+        value: |geo|::max_i32(0, intrinsic_px),
+        min_px: 0,
+        max_px: 0x3FFF_FFFF
+    }
+}
+
+public machine size_grow(
+    weight: i32
+) -> SizeSpec {
+    SizeSpec {
+        kind: SIZE_GROW,
+        value: |geo|::max_i32(1, weight),
+        min_px: 0,
+        max_px: 0x3FFF_FFFF
+    }
+}
+
+public machine size_grow_bounded(
+    weight: i32,
+    min_px: i32,
+    max_px: i32
+) -> SizeSpec {
+    SizeSpec {
+        kind: SIZE_GROW,
+        value: |geo|::max_i32(1, weight),
+        min_px: |geo|::max_i32(0, min_px),
+        max_px: |geo|::max_i32(min_px, max_px)
+    }
+}
+
+public machine size_percent(
+    milli: i32
+) -> SizeSpec {
+    SizeSpec {
+        kind: SIZE_PERCENT,
+        value: |geo|::clamp_i32(milli, 0, 1000),
+        min_px: 0,
+        max_px: 0x3FFF_FFFF
+    }
+}
+
+public data BoxSpec [copy] {
+    parent: u32;
+    first_child: u32;
+    next_sibling: u32;
+    axis: u32;
+    grid_cols: u32;
+    align: u32;
+    justify: u32;
+    gap: i32;
+    pad: |geo|::Insets;
+    width: SizeSpec;
+    height: SizeSpec;
+}
+
+public machine box_spec(
+    axis: u32,
+    width: SizeSpec,
+    height: SizeSpec
+) -> BoxSpec {
+    BoxSpec {
+        parent: NO_NODE,
+        first_child: NO_NODE,
+        next_sibling: NO_NODE,
+        axis: axis,
+        grid_cols: 1u32,
+        align: ALIGN_STRETCH,
+        justify: JUSTIFY_START,
+        gap: 0,
+        pad: |geo|::Insets { .. },
+        width: width,
+        height: height
+    }
+}
+
+public data Arena {
+    count: u32;
+}
+
+public machine arena_reset(
+    arena: @mutable Arena
+) {
+    arena.count = 0u32;
+}
+
+public machine arena_add(
+    arena: @mutable Arena,
+    nodes: @mutable [BoxSpec],
+    parent: u32,
+    spec: BoxSpec
+) -> u32
+    terminates?
+{
+    let idx: u32 = arena.count;
+    let idx_u64: u64 = idx as u64;
+    let res: u32 = match idx_u64 < nodes.length {
+        false -> NO_NODE,
+        true -> {
+            mutable item: BoxSpec = spec;
+            item.parent = parent;
+            item.first_child = NO_NODE;
+            item.next_sibling = NO_NODE;
+            nodes[idx_u64] = item;
+            arena.count = idx +| 1u32;
+            match parent != NO_NODE && (parent as u64) < (idx_u64) {
+                true -> append_child(nodes, parent, idx),
+                false -> {}
+            };
+            idx
+        }
+    };
+    res
+}
+
+machine append_child(
+    nodes: @mutable [BoxSpec],
+    parent: u32,
+    child: u32
+)
+    terminates?
+{
+    let p_idx: u64 = parent as u64;
+    match p_idx < nodes.length {
+        false -> {},
+        true -> {
+            let first: u32 = nodes[p_idx].first_child;
+            match first == NO_NODE {
+                true -> {
+                    nodes[p_idx].first_child = child;
+                },
+                false -> append_sibling(nodes, first, child, nodes.length)
+            };
+        }
+    };
+}
+
+machine append_sibling(
+    nodes: @mutable [BoxSpec],
+    cur: u32,
+    child: u32,
+    budget: u64
+)
+    terminates by budget
+{
+    let c_idx: u64 = cur as u64;
+    let valid: bool8 = budget > 0u64 && c_idx < nodes.length;
+    let nxt: u32 = match valid {
+        true -> nodes[c_idx].next_sibling,
+        false -> NO_NODE
+    };
+    match valid && nxt == NO_NODE {
+        true -> {
+            nodes[c_idx].next_sibling = child;
+        },
+        false -> {}
+    };
+    transition valid && nxt != NO_NODE {
+        true -> append_sibling(nodes, nxt, child, budget - 1u64),
+        false -> {}
+    }
+}
+
+machine clamp_size_spec(
+    spec: SizeSpec,
+    raw: i32
+) -> i32 {
+    let hi: i32 = match spec.max_px > 0 {
+        true -> spec.max_px,
+        false -> 0x3FFF_FFFF
+    };
+    |geo|::clamp_i32(raw, |geo|::max_i32(0, spec.min_px), hi)
+}
+
+// Pass 1 (bottom-up): compute intrinsic (hug/fixed/min) sizes in reverse node order.
+// Requires parent index < child index (guaranteed by `arena_add`).
+machine measure_children_sum(
+    nodes: @[BoxSpec],
+    measured: @[|geo|::Size],
+    cur: u32,
+    axis: u32,
+    gap: i32,
+    grid_cols: u32,
+    count: u32,
+    sum_w: i32,
+    sum_h: i32,
+    max_w: i32,
+    max_h: i32,
+    budget: u64
+) -> |geo|::Size
+    terminates by budget
+{
+    let valid: bool8 = budget > 0u64 && cur != NO_NODE && (cur as u64) < nodes.length && (cur as u64) < measured.length;
+    let c_idx: u64 = match valid {
+        true -> cur as u64,
+        false -> 0u64
+    };
+    let cw: i32 = match valid {
+        true -> measured[c_idx].w,
+        false -> 0
+    };
+    let ch: i32 = match valid {
+        true -> measured[c_idx].h,
+        false -> 0
+    };
+    let next_cur: u32 = match valid {
+        true -> nodes[c_idx].next_sibling,
+        false -> NO_NODE
+    };
+    let g: i32 = match count > 0u32 {
+        true -> |geo|::max_i32(0, gap),
+        false -> 0
+    };
+    let n_sum_w: i32 = |geo|::add_i32(|geo|::add_i32(sum_w, g), cw);
+    let n_sum_h: i32 = |geo|::add_i32(|geo|::add_i32(sum_h, g), ch);
+    let n_max_w: i32 = |geo|::max_i32(max_w, cw);
+    let n_max_h: i32 = |geo|::max_i32(max_h, ch);
+    let done_size: |geo|::Size = match valid {
+        true -> |geo|::Size { .. },
+        false ->
+            match {
+                axis == AXIS_ROW -> |geo|::Size { w: sum_w, h: max_h },
+                axis == AXIS_COL -> |geo|::Size { w: max_w, h: sum_h },
+                axis == AXIS_GRID -> {
+                    let cols: u32 = match grid_cols > 0u32 {
+                        true -> grid_cols,
+                        false -> 1u32
+                    };
+                    let rows: u32 = match count == 0u32 {
+                        true -> 0u32,
+                        false -> (count +| cols -| 1u32) / cols
+                    };
+                    let g_eff: i32 = |geo|::max_i32(0, gap);
+                    let gw: i32 = |geo|::add_i32(|cv|::narrow_u32_to_i32_saturating(cols) *| max_w, |cv|::narrow_u32_to_i32_saturating(cols -| 1u32) *| g_eff);
+                    let gh: i32 = match rows > 0u32 {
+                        true -> |geo|::add_i32(|cv|::narrow_u32_to_i32_saturating(rows) *| max_h, |cv|::narrow_u32_to_i32_saturating(rows -| 1u32) *| g_eff),
+                        false -> 0
+                    };
+                    |geo|::Size { w: gw, h: gh }
+                },
+                _ -> |geo|::Size { w: max_w, h: max_h }
+            }
+    };
+    transition valid {
+        true -> measure_children_sum(nodes, measured, next_cur, axis, gap, grid_cols, count +| 1u32, n_sum_w, n_sum_h, n_max_w, n_max_h, budget - 1u64),
+        false -> done_size
+    }
+}
+
+machine pass_measure(
+    nodes: @[BoxSpec],
+    measured: @mutable [|geo|::Size],
+    idx: u64
+)
+    terminates by idx
+{
+    let active: bool8 = idx > 0u64 && (idx - 1u64) < nodes.length && (idx - 1u64) < measured.length;
+    match active {
+        true -> {
+            let i: u64 = idx - 1u64;
+            let n: BoxSpec = nodes[i];
+            let inner: |geo|::Size = measure_children_sum(nodes, @measured[..], n.first_child, n.axis, n.gap, n.grid_cols, 0u32, 0, 0, 0, 0, nodes.length);
+            let pad_w: i32 = |geo|::add_i32(n.pad.left, n.pad.right);
+            let pad_h: i32 = |geo|::add_i32(n.pad.top, n.pad.bottom);
+            let content_w: i32 = |geo|::add_i32(inner.w, pad_w);
+            let content_h: i32 = |geo|::add_i32(inner.h, pad_h);
+            let mw: i32 = match {
+                n.width.kind == SIZE_FIXED -> clamp_size_spec(n.width, n.width.value),
+                n.width.kind == SIZE_HUG -> clamp_size_spec(n.width, |geo|::max_i32(n.width.value, content_w)),
+                n.width.kind == SIZE_GROW -> clamp_size_spec(n.width, |geo|::max_i32(n.width.min_px, content_w)),
+                _ -> clamp_size_spec(n.width, content_w)
+            };
+            let mh: i32 = match {
+                n.height.kind == SIZE_FIXED -> clamp_size_spec(n.height, n.height.value),
+                n.height.kind == SIZE_HUG -> clamp_size_spec(n.height, |geo|::max_i32(n.height.value, content_h)),
+                n.height.kind == SIZE_GROW -> clamp_size_spec(n.height, |geo|::max_i32(n.height.min_px, content_h)),
+                _ -> clamp_size_spec(n.height, content_h)
+            };
+            measured[i] = |geo|::Size { w: mw, h: mh };
+        },
+        false -> {}
+    };
+    transition active {
+        true -> pass_measure(nodes, measured, idx - 1u64),
+        false -> {}
+    }
+}
+
+data AxisTotals [copy] {
+    fixed_px: i32;
+    grow_weight: i32;
+    child_count: u32;
+}
+
+machine sum_axis(
+    nodes: @[BoxSpec],
+    measured: @[|geo|::Size],
+    cur: u32,
+    is_row: bool8,
+    parent_main: i32,
+    acc: AxisTotals,
+    budget: u64
+) -> AxisTotals
+    terminates by budget
+{
+    let valid: bool8 = budget > 0u64 && cur != NO_NODE && (cur as u64) < nodes.length && (cur as u64) < measured.length;
+    let c_idx: u64 = match valid {
+        true -> cur as u64,
+        false -> 0u64
+    };
+    let next_cur: u32 = match valid {
+        true -> nodes[c_idx].next_sibling,
+        false -> NO_NODE
+    };
+    let next_acc: AxisTotals = match valid {
+        false -> acc,
+        true -> {
+            let n: BoxSpec = nodes[c_idx];
+            let spec: SizeSpec = match is_row {
+                true -> n.width,
+                false -> n.height
+            };
+            let meas: i32 = match is_row {
+                true -> measured[c_idx].w,
+                false -> measured[c_idx].h
+            };
+            match {
+                spec.kind == SIZE_GROW ->
+                    AxisTotals {
+                        fixed_px: acc.fixed_px,
+                        grow_weight: |geo|::add_i32(acc.grow_weight, |geo|::max_i32(1, spec.value)),
+                        child_count: acc.child_count +| 1u32
+                    },
+                spec.kind == SIZE_PERCENT -> {
+                    let px: i32 = clamp_size_spec(spec, |cv|::narrow_i64_to_i32_saturating(((parent_main as i64) * (spec.value as i64)) / 1000i64));
+                    AxisTotals {
+                        fixed_px: |geo|::add_i32(acc.fixed_px, px),
+                        grow_weight: acc.grow_weight,
+                        child_count: acc.child_count +| 1u32
+                    }
+                },
+                _ -> AxisTotals {
+                        fixed_px: |geo|::add_i32(acc.fixed_px, meas),
+                        grow_weight: acc.grow_weight,
+                        child_count: acc.child_count +| 1u32
+                    }
+            }
+        }
+    };
+    transition valid {
+        true -> sum_axis(nodes, measured, next_cur, is_row, parent_main, next_acc, budget - 1u64),
+        false -> acc
+    }
+}
+
+machine resolve_cross(
+    spec: SizeSpec,
+    measured_px: i32,
+    avail_px: i32,
+    align: u32
+) -> i32 {
+    let base: i32 = match {
+        spec.kind == SIZE_FIXED -> clamp_size_spec(spec, spec.value),
+        spec.kind == SIZE_PERCENT -> clamp_size_spec(spec, |cv|::narrow_i64_to_i32_saturating(((avail_px as i64) * (spec.value as i64)) / 1000i64)),
+        spec.kind == SIZE_GROW -> clamp_size_spec(spec, avail_px),
+        _ ->
+            match align == ALIGN_STRETCH {
+                true -> clamp_size_spec(spec, avail_px),
+                false -> clamp_size_spec(spec, |geo|::min_i32(measured_px, avail_px))
+            }
+    };
+    |geo|::max_i32(0, base)
+}
+
+machine align_offset(
+    align: u32,
+    avail: i32,
+    child_sz: i32
+) -> i32 {
+    let free: i32 = |geo|::max_i32(0, |geo|::sub_i32(avail, child_sz));
+    transition {
+        align == ALIGN_CENTER -> free / 2,
+        align == ALIGN_END -> free,
+        _ -> 0
+    }
+}
+
+machine place_linear_children(
+    nodes: @[BoxSpec],
+    measured: @[|geo|::Size],
+    rects: @mutable [|geo|::Rect],
+    cur: u32,
+    content: |geo|::Rect,
+    is_row: bool8,
+    align: u32,
+    gap: i32,
+    free_grow: i32,
+    total_weight: i32,
+    shrink_num: i32,
+    shrink_den: i32,
+    cursor: i32,
+    extra_step: i32,
+    budget: u64
+)
+    terminates by budget
+{
+    let valid: bool8 = budget > 0u64 && cur != NO_NODE && (cur as u64) < nodes.length && (cur as u64) < measured.length && (cur as u64) < rects.length;
+    let c_idx: u64 = match valid {
+        true -> cur as u64,
+        false -> 0u64
+    };
+    let next_cur: u32 = match valid {
+        true -> nodes[c_idx].next_sibling,
+        false -> NO_NODE
+    };
+    let next_cursor: i32 = match valid {
+        false -> cursor,
+        true -> {
+            let n: BoxSpec = nodes[c_idx];
+            let main_spec: SizeSpec = match is_row {
+                true -> n.width,
+                false -> n.height
+            };
+            let cross_spec: SizeSpec = match is_row {
+                true -> n.height,
+                false -> n.width
+            };
+            let meas_main: i32 = match is_row {
+                true -> measured[c_idx].w,
+                false -> measured[c_idx].h
+            };
+            let meas_cross: i32 = match is_row {
+                true -> measured[c_idx].h,
+                false -> measured[c_idx].w
+            };
+            let avail_main: i32 = match is_row {
+                true -> content.w,
+                false -> content.h
+            };
+            let avail_cross: i32 = match is_row {
+                true -> content.h,
+                false -> content.w
+            };
+            let raw_main: i32 = match {
+                main_spec.kind == SIZE_GROW && total_weight > 0 ->
+                    clamp_size_spec(
+                        main_spec,
+                        |cv|::narrow_i64_to_i32_saturating(((free_grow as i64) * (|geo|::max_i32(1, main_spec.value) as i64)) / (total_weight as i64))
+                    ),
+                main_spec.kind == SIZE_PERCENT ->
+                    clamp_size_spec(main_spec, |cv|::narrow_i64_to_i32_saturating(((avail_main as i64) * (main_spec.value as i64)) / 1000i64)),
+                _ ->
+                    match shrink_den > 0 && shrink_num < shrink_den {
+                        true -> |cv|::narrow_i64_to_i32_saturating(((meas_main as i64) * (shrink_num as i64)) / (shrink_den as i64)),
+                        false -> meas_main
+                    }
+            };
+            let child_main: i32 = |geo|::max_i32(0, raw_main);
+            let child_cross: i32 = resolve_cross(cross_spec, meas_cross, avail_cross, align);
+            let cross_off: i32 = align_offset(align, avail_cross, child_cross);
+            rects[c_idx] = match is_row {
+                true -> |geo|::rect(cursor, |geo|::add_i32(content.y, cross_off), child_main, child_cross),
+                false -> |geo|::rect(|geo|::add_i32(content.x, cross_off), cursor, child_cross, child_main)
+            };
+            |geo|::add_i32(|geo|::add_i32(cursor, child_main), |geo|::add_i32(gap, extra_step))
+        }
+    };
+    transition valid {
+        true ->
+            place_linear_children(
+                nodes,
+                measured,
+                rects,
+                next_cur,
+                content,
+                is_row,
+                align,
+                gap,
+                free_grow,
+                total_weight,
+                shrink_num,
+                shrink_den,
+                next_cursor,
+                extra_step,
+                budget - 1u64
+            ),
+        false -> {}
+    }
+}
+
+machine place_stack_children(
+    nodes: @[BoxSpec],
+    measured: @[|geo|::Size],
+    rects: @mutable [|geo|::Rect],
+    cur: u32,
+    content: |geo|::Rect,
+    align: u32,
+    budget: u64
+)
+    terminates by budget
+{
+    let valid: bool8 = budget > 0u64 && cur != NO_NODE && (cur as u64) < nodes.length && (cur as u64) < measured.length && (cur as u64) < rects.length;
+    let c_idx: u64 = match valid {
+        true -> cur as u64,
+        false -> 0u64
+    };
+    let next_cur: u32 = match valid {
+        true -> nodes[c_idx].next_sibling,
+        false -> NO_NODE
+    };
+    match valid {
+        true -> {
+            let n: BoxSpec = nodes[c_idx];
+            let cw: i32 = resolve_cross(n.width, measured[c_idx].w, content.w, align);
+            let ch: i32 = resolve_cross(n.height, measured[c_idx].h, content.h, align);
+            let ox: i32 = align_offset(align, content.w, cw);
+            let oy: i32 = align_offset(align, content.h, ch);
+            rects[c_idx] = |geo|::rect(|geo|::add_i32(content.x, ox), |geo|::add_i32(content.y, oy), cw, ch);
+        },
+        false -> {}
+    };
+    transition valid {
+        true -> place_stack_children(nodes, measured, rects, next_cur, content, align, budget - 1u64),
+        false -> {}
+    }
+}
+
+machine place_grid_children(
+    nodes: @[BoxSpec],
+    measured: @[|geo|::Size],
+    rects: @mutable [|geo|::Rect],
+    cur: u32,
+    content: |geo|::Rect,
+    cols: u32,
+    gap: i32,
+    cell_w: i32,
+    cell_h: i32,
+    slot: u32,
+    budget: u64
+)
+    terminates by budget
+{
+    let valid: bool8 = budget > 0u64 && cur != NO_NODE && (cur as u64) < nodes.length && (cur as u64) < measured.length && (cur as u64) < rects.length
+        && cols > 0u32;
+    let c_idx: u64 = match valid {
+        true -> cur as u64,
+        false -> 0u64
+    };
+    let next_cur: u32 = match valid {
+        true -> nodes[c_idx].next_sibling,
+        false -> NO_NODE
+    };
+    match valid {
+        true -> {
+            let col: u32 = slot % cols;
+            let row: u32 = slot / cols;
+            let x: i32 = |geo|::add_i32(content.x, |cv|::narrow_u32_to_i32_saturating(col) *| |geo|::add_i32(cell_w, gap));
+            let y: i32 = |geo|::add_i32(content.y, |cv|::narrow_u32_to_i32_saturating(row) *| |geo|::add_i32(cell_h, gap));
+            let h_use: i32 = match cell_h > 0 {
+                true -> cell_h,
+                false -> measured[c_idx].h
+            };
+            rects[c_idx] = |geo|::rect(x, y, cell_w, h_use);
+        },
+        false -> {}
+    };
+    transition valid {
+        true -> place_grid_children(nodes, measured, rects, next_cur, content, cols, gap, cell_w, cell_h, slot +| 1u32, budget - 1u64),
+        false -> {}
+    }
+}
+
+machine count_children(
+    nodes: @[BoxSpec],
+    cur: u32,
+    acc: u32,
+    budget: u64
+) -> u32
+    terminates by budget
+{
+    let valid: bool8 = budget > 0u64 && cur != NO_NODE && (cur as u64) < nodes.length;
+    let nxt: u32 = match valid {
+        true -> nodes[cur as u64].next_sibling,
+        false -> NO_NODE
+    };
+    transition valid {
+        true -> count_children(nodes, nxt, acc +| 1u32, budget - 1u64),
+        false -> acc
+    }
+}
+
+// Pass 2 (top-down): assign child rects in forward node order (parent < child).
+machine pass_place(
+    nodes: @[BoxSpec],
+    measured: @[|geo|::Size],
+    rects: @mutable [|geo|::Rect],
+    idx: u64,
+    count: u64
+)
+    terminates by count -| idx
+{
+    let active: bool8 = idx < count && idx < nodes.length && idx < measured.length && idx < rects.length;
+    match active {
+        true -> {
+            let n: BoxSpec = nodes[idx];
+            match n.first_child != NO_NODE {
+                false -> {},
+                true -> {
+                    let content: |geo|::Rect = |geo|::inset4(rects[idx], n.pad);
+                    let g: i32 = |geo|::max_i32(0, n.gap);
+                    match {
+                        n.axis == AXIS_ROW || n.axis == AXIS_COL -> {
+                            let is_row: bool8 = n.axis == AXIS_ROW;
+                            let main_avail: i32 = match is_row {
+                                true -> content.w,
+                                false -> content.h
+                            };
+                            let totals: AxisTotals = sum_axis(nodes, measured, n.first_child, is_row, main_avail, AxisTotals { .. }, count);
+                            let gaps_px: i32 = match totals.child_count > 1u32 {
+                                true -> |cv|::narrow_u32_to_i32_saturating(totals.child_count -| 1u32) *| g,
+                                false -> 0
+                            };
+                            let avail_after_gaps: i32 = |geo|::max_i32(0, |geo|::sub_i32(main_avail, gaps_px));
+                            let free_px: i32 = |geo|::max_i32(0, |geo|::sub_i32(avail_after_gaps, totals.fixed_px));
+                            let shrink_den: i32 = match totals.fixed_px > avail_after_gaps && totals.grow_weight == 0 {
+                                true -> totals.fixed_px,
+                                false -> 0
+                            };
+                            let start_off: i32 = match totals.grow_weight == 0 && totals.fixed_px < avail_after_gaps {
+                                true ->
+                                    match {
+                                        n.justify == JUSTIFY_CENTER -> free_px / 2,
+                                        n.justify == JUSTIFY_END -> free_px,
+                                        _ -> 0
+                                    },
+                                false -> 0
+                            };
+                            let extra_step: i32 = match totals.grow_weight == 0 && n.justify == JUSTIFY_BETWEEN && totals.child_count > 1u32 {
+                                true -> {
+                                    let d: i32 = |geo|::max_i32(1, |cv|::narrow_u32_to_i32_saturating(totals.child_count -| 1u32));
+                                    match d > 0 {
+                                        true -> free_px / d,
+                                        false -> 0
+                                    }
+                                },
+                                false -> 0
+                            };
+                            let origin: i32 = match is_row {
+                                true -> |geo|::add_i32(content.x, start_off),
+                                false -> |geo|::add_i32(content.y, start_off)
+                            };
+                            place_linear_children(
+                                nodes,
+                                measured,
+                                rects,
+                                n.first_child,
+                                content,
+                                is_row,
+                                n.align,
+                                g,
+                                free_px,
+                                totals.grow_weight,
+                                avail_after_gaps,
+                                shrink_den,
+                                origin,
+                                extra_step,
+                                count
+                            );
+                        },
+                        n.axis == AXIS_GRID -> {
+                            let cols: u32 = match n.grid_cols > 0u32 {
+                                true -> n.grid_cols,
+                                false -> 1u32
+                            };
+                            let kids: u32 = count_children(nodes, n.first_child, 0u32, count);
+                            let rows: u32 = match kids == 0u32 {
+                                true -> 1u32,
+                                false -> (kids +| cols -| 1u32) / cols
+                            };
+                            let cols_i: i32 = |geo|::max_i32(1, |cv|::narrow_u32_to_i32_saturating(cols));
+                            let rows_i: i32 = |geo|::max_i32(1, |cv|::narrow_u32_to_i32_saturating(rows));
+                            let gap_x: i32 = (cols_i -| 1) *| g;
+                            let gap_y: i32 = (rows_i -| 1) *| g;
+                            let cell_w: i32 = match cols_i > 0 {
+                                true -> |geo|::max_i32(0, |geo|::sub_i32(content.w, gap_x)) / cols_i,
+                                false -> 0
+                            };
+                            let cell_h: i32 = match rows_i > 0 {
+                                true -> |geo|::max_i32(0, |geo|::sub_i32(content.h, gap_y)) / rows_i,
+                                false -> 0
+                            };
+                            place_grid_children(nodes, measured, rects, n.first_child, content, cols, g, cell_w, cell_h, 0u32, count);
+                        },
+                        _ -> place_stack_children(nodes, measured, rects, n.first_child, content, n.align, count)
+                    };
+                }
+            };
+        },
+        false -> {}
+    };
+    transition active {
+        true -> pass_place(nodes, measured, rects, idx + 1u64, count),
+        false -> {}
+    }
+}
+
+public machine solve(
+    arena: @Arena,
+    nodes: @[BoxSpec],
+    viewport: |geo|::Rect,
+    measured_scratch: @mutable [|geo|::Size],
+    out_rects: @mutable [|geo|::Rect]
+) -> bool8
+    terminates?
+{
+    let n: u64 = arena.count as u64;
+    let ok: bool8 = n > 0u64 && n <= nodes.length && n <= measured_scratch.length && n <= out_rects.length;
+    match ok {
+        true -> {
+            pass_measure(nodes, measured_scratch, n);
+            let root: BoxSpec = nodes[0];
+            let rw: i32 = match {
+                root.width.kind == SIZE_FIXED -> clamp_size_spec(root.width, root.width.value),
+                root.width.kind == SIZE_HUG -> clamp_size_spec(root.width, measured_scratch[0].w),
+                _ -> viewport.w
+            };
+            let rh: i32 = match {
+                root.height.kind == SIZE_FIXED -> clamp_size_spec(root.height, root.height.value),
+                root.height.kind == SIZE_HUG -> clamp_size_spec(root.height, measured_scratch[0].h),
+                _ -> viewport.h
+            };
+            out_rects[0] = |geo|::rect(viewport.x, viewport.y, rw, rh);
+            pass_place(nodes, @measured_scratch[..], out_rects, 0u64, n);
+        },
+        false -> {}
+    };
+    ok
+}
+
+// ============================================================================
+// Anchored Overlay / Popover Placement Solver (Auto-Flip + Viewport Clamp)
+// ============================================================================
+
+public machine place_overlay(
+    anchor: |geo|::Rect,
+    size: |geo|::Size,
+    viewport: |geo|::Rect,
+    preferred_edge: u32,
+    align: u32,
+    gap: i32,
+    margin: i32
+) -> |geo|::Rect {
+    let min_x: i32 = |geo|::add_i32(viewport.x, margin);
+    let min_y: i32 = |geo|::add_i32(viewport.y, margin);
+    let max_x: i32 = |geo|::sub_i32(|geo|::sub_i32(|geo|::right(viewport), margin), size.w);
+    let max_y: i32 = |geo|::sub_i32(|geo|::sub_i32(|geo|::bottom(viewport), margin), size.h);
+
+    let above_y: i32 = |geo|::sub_i32(|geo|::sub_i32(anchor.y, gap), size.h);
+    let below_y: i32 = |geo|::add_i32(|geo|::bottom(anchor), gap);
+    let left_x: i32 = |geo|::sub_i32(|geo|::sub_i32(anchor.x, gap), size.w);
+    let right_x: i32 = |geo|::add_i32(|geo|::right(anchor), gap);
+
+    let aligned_x: i32 = match {
+        align == ALIGN_CENTER -> |geo|::add_i32(anchor.x, |geo|::sub_i32(anchor.w, size.w) / 2),
+        align == ALIGN_END -> |geo|::sub_i32(|geo|::right(anchor), size.w),
+        _ -> anchor.x
+    };
+    let aligned_y: i32 = match {
+        align == ALIGN_CENTER -> |geo|::add_i32(anchor.y, |geo|::sub_i32(anchor.h, size.h) / 2),
+        align == ALIGN_END -> |geo|::sub_i32(|geo|::bottom(anchor), size.h),
+        _ -> anchor.y
+    };
+
+    let raw_x: i32 = match {
+        preferred_edge == EDGE_LEFT ->
+            match left_x < min_x && right_x <= max_x {
+                true -> right_x,
+                false -> left_x
+            },
+        preferred_edge == EDGE_RIGHT ->
+            match right_x > max_x && left_x >= min_x {
+                true -> left_x,
+                false -> right_x
+            },
+        _ -> aligned_x
+    };
+    let raw_y: i32 = match {
+        preferred_edge == EDGE_TOP ->
+            match above_y < min_y && below_y <= max_y {
+                true -> below_y,
+                false -> above_y
+            },
+        preferred_edge == EDGE_BOTTOM ->
+            match below_y > max_y && above_y >= min_y {
+                true -> above_y,
+                false -> below_y
+            },
+        _ -> aligned_y
+    };
+    |geo|::rect(|geo|::clamp_i32(raw_x, min_x, max_x), |geo|::clamp_i32(raw_y, min_y, max_y), size.w, size.h)
+}
+
+// ============================================================================
+// Virtualized 64-bit Scroll Windowing (migrated from Gui/scroll.omg)
+// ============================================================================
+
+public data Rows [copy] {
+    first: u64;
+    end: u64;
+    y: i32;
+}
+
+public data Scroll [copy] {
+    offset: u64;
+}
+
+public data ScrollView [copy] {
+    rows: Rows;
+    remaining: i32;
+    changed: bool8;
+}
+
+public machine visible_rows(
+    total: u64,
+    row_h: i32,
+    offset: i32,
+    height: i32
+) -> Rows {
+    let start: u64 = |cv|::narrow_i32_to_u64_saturating(offset);
+    let h: u64 = |cv|::narrow_i32_to_u64_saturating(height);
+    let step: u64 = |cv|::narrow_i32_to_u64_saturating(row_h);
+    let rows: Rows = match step > 0u64 && h > 0u64 && start <= 2147483647u64 && h <= 2147483647u64 && step <= 2147483647u64 {
+        true -> {
+            let first: u64 = start / step;
+            let end: u64 = (start + h + step - 1u64) / step;
+            let y: i32 = |geo|::sub_i32(0, |cv|::narrow_u64_to_i32_saturating(start % step));
+            match first < total {
+                true ->
+                    Rows {
+                        first: first,
+                        end: match end < total {
+                            true -> end,
+                            false -> total
+                        },
+                        y: y
+                    },
+                false -> Rows { first: total, end: total, y: 0 }
+            }
+        },
+        false -> Rows { .. }
+    };
+    rows
+}
+
+machine visible_64(
+    total: u64,
+    row_h: i32,
+    step: u64,
+    height: i32,
+    offset: u64
+) -> Rows
+    requires step > 0u64 && step <= 2147483647u64
+{
+    let first: u64 = offset / step;
+    let within: i32 = |cv|::narrow_u64_to_i32_saturating(offset % step);
+    let rows: Rows = match first < total {
+        true -> {
+            let part: Rows = visible_rows(total - first, row_h, within, height);
+            let end: u64 = match part.end < total - first {
+                true -> first +| part.end,
+                false -> total
+            };
+            Rows { first: first, end: end, y: part.y }
+        },
+        false -> Rows { first: total, end: total, y: 0 }
+    };
+    rows
+}
+
+public machine scroll_rows(
+    state: @mutable Scroll,
+    total: u64,
+    row_h: i32,
+    height: i32,
+    delta: i32
+) -> ScrollView {
+    let step: u64 = |cv|::narrow_i32_to_u64_saturating(row_h);
+    let window: u64 = |cv|::narrow_i32_to_u64_saturating(height);
+    let result: ScrollView = match step > 0u64 && step <= 2147483647u64 && window > 0u64 {
+        false -> ScrollView { remaining: delta, .. },
+        true -> {
+            let extent: u64 = total *| step;
+            let limit: u64 = extent -| window;
+            let previous: u64 = state.offset;
+            let old: u64 = match previous < limit {
+                true -> previous,
+                false -> limit
+            };
+            let target: u64 = match delta < 0 {
+                true -> old -| |cv|::narrow_i64_to_u64_saturating(0i64 - (delta as i64)),
+                false -> old +| |cv|::narrow_i32_to_u64_saturating(delta)
+            };
+            let next: u64 = match target < limit {
+                true -> target,
+                false -> limit
+            };
+            let moved: u64 = match next >= old {
+                true -> next - old,
+                false -> old -next
+            };
+            let left: i32 = match moved <= 2147483648u64 {
+                true ->
+                    match delta < 0 {
+                        true -> |cv|::narrow_i64_to_i32_saturating((delta as i64) + (moved as i64)),
+                        false -> |cv|::narrow_i64_to_i32_saturating((delta as i64) - (moved as i64))
+                    },
+                false -> 0
+            };
+            state.offset = next;
+            ScrollView {
+                rows: visible_64(total, row_h, step, height, next),
+                remaining: left,
+                changed: previous != next
+            }
+        }
+    };
+    result
+}

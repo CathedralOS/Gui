@@ -1,0 +1,400 @@
+// Pure freestanding two-phase interaction router:
+//   - Back-to-front target registration (`register`), single-pass resolution (`resolve`),
+//     caller-owned `Slot` ownership, focus traversal, pointer capture, drag-drop, and shortcuts.
+use geometry.omg as geo;
+
+public const HOVER: u32 = 1u32;
+public const CLICK: u32 = 2u32;
+public const DRAG: u32 = 4u32;
+public const FOCUS: u32 = 8u32;
+public const WHEEL: u32 = 16u32;
+public const DROP_TARGET: u32 = 32u32;
+
+public const MOD_SHIFT: u32 = 1u32;
+public const MOD_CTRL: u32 = 2u32;
+public const MOD_ALT: u32 = 4u32;
+public const MOD_META: u32 = 8u32;
+
+public data Input [copy] {
+    x: i32;
+    y: i32;
+    down: bool8;
+    tab: bool8;
+    shift: bool8;
+    activate: bool8;
+    cancel: bool8;
+    wheel_y: i32;
+    key_code: u32;
+    key_mods: u32;
+}
+
+public data Slot {
+    tick: u64;
+    rank: u64;
+    area: |geo|::Rect;
+    visible: |geo|::Rect;
+    sense: u32;
+    was_focused: bool8;
+    was_pressed: bool8;
+}
+
+public data Response [copy] {
+    rect: |geo|::Rect;
+    visible: |geo|::Rect;
+    inside: bool8;
+    hovered: bool8;
+    pressed: bool8;
+    clicked: bool8;
+    released: bool8;
+    dragged: bool8;
+    drag_started: bool8;
+    drag_stopped: bool8;
+    focused: bool8;
+    gained_focus: bool8;
+    lost_focus: bool8;
+    cancelled: bool8;
+    changed: bool8;
+    wheel_y: i32;
+    dx: i32;
+    dy: i32;
+}
+
+public data Ui {
+    input: Input;
+    tick: u64;
+    count: u64;
+    resolved: bool8;
+    previous_down: bool8;
+    previous_capture: u64;
+    previous_focus: u64;
+    first_tab: u64;
+    last_tab: u64;
+    next_tab: u64;
+    prev_tab: u64;
+    hit: u64;
+    hit_sense: u32;
+    wheel_hit: u64;
+    focus: u64;
+    capture: u64;
+    owner_sense: u32;
+    start_x: i32;
+    start_y: i32;
+    dragging: bool8;
+    started: bool8;
+    released: u64;
+    clicked: u64;
+    dx: i32;
+    dy: i32;
+    drag_payload_kind: u32;
+    drag_payload_id: u64;
+}
+
+public machine begin(
+    ui: @mutable Ui,
+    input: Input
+) {
+    let last: Input = ui.input;
+    let tick: u64 = ui.tick +% 1u64;
+    ui.tick = tick;
+    ui.previous_down = last.down;
+    ui.input = input;
+    ui.count = 0u64;
+    ui.resolved = false;
+    ui.previous_focus = ui.focus;
+    ui.previous_capture = ui.capture;
+    ui.focus = 0u64;
+    ui.capture = 0u64;
+    ui.hit = 0u64;
+    ui.hit_sense = 0u32;
+    ui.wheel_hit = 0u64;
+    ui.first_tab = 0u64;
+    ui.last_tab = 0u64;
+    ui.next_tab = 0u64;
+    ui.prev_tab = 0u64;
+    ui.started = false;
+    ui.released = 0u64;
+    ui.clicked = 0u64;
+    ui.dx = 0;
+    ui.dy = 0;
+}
+
+machine tab_stop(
+    ui: @mutable Ui,
+    rank: u64,
+    focused: bool8
+) {
+    match ui.first_tab == 0u64 {
+        true -> {
+            ui.first_tab = rank;
+        },
+        false -> {}
+    };
+    match {
+        focused -> {
+            ui.prev_tab = ui.last_tab;
+            ui.focus = rank;
+        },
+        ui.focus != 0u64 && ui.next_tab == 0u64 -> {
+            ui.next_tab = rank;
+        },
+        _ -> {}
+    };
+    ui.last_tab = rank;
+}
+
+public machine register(
+    ui: @mutable Ui,
+    slot: @mutable Slot,
+    area: |geo|::Rect,
+    clip: |geo|::Rect,
+    sense: u32
+) {
+    match !ui.resolved && (slot.tick != ui.tick || slot.rank == 0u64) {
+        true -> {
+            let prior: bool8 = slot.rank != 0u64 && (slot.tick +% 1u64) == ui.tick;
+            let focused: bool8 = prior && ui.previous_focus == slot.rank;
+            let captured: bool8 = prior && ui.previous_capture == slot.rank;
+            let rank: u64 = ui.count +% 1u64;
+            let visible: |geo|::Rect = |geo|::intersect(clip, area);
+            ui.count = rank;
+            slot.tick = ui.tick;
+            slot.rank = rank;
+            slot.area = area;
+            slot.visible = visible;
+            slot.sense = sense;
+            slot.was_focused = focused;
+            slot.was_pressed = captured;
+            let inside: bool8 = |geo|::contains (visible, ui.input.x, ui.input.y);
+            match sense != 0u32 && inside {
+                true -> {
+                    ui.hit = rank;
+                    ui.hit_sense = sense;
+                    match (sense & WHEEL) != 0u32 {
+                        true -> {
+                            ui.wheel_hit = rank;
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            match (sense & FOCUS) != 0u32 && visible.w > 0 && visible.h > 0 {
+                true -> tab_stop(ui, rank, focused),
+                false -> {}
+            };
+            let accepted: u32 = ui.owner_sense & sense & (CLICK | DRAG);
+            let valid: bool8 = accepted != 0u32 && (!ui.dragging || (accepted & DRAG) != 0u32);
+            match captured && visible.w > 0 && visible.h > 0 && valid {
+                true -> {
+                    ui.capture = rank;
+                    ui.owner_sense = accepted;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+}
+
+machine press(
+    ui: @mutable Ui
+) {
+    ui.start_x = ui.input.x;
+    ui.start_y = ui.input.y;
+    ui.dragging = false;
+    ui.focus = match (ui.hit_sense & FOCUS) != 0u32 {
+        true -> ui.hit,
+        false -> 0u64
+    };
+    match (ui.hit_sense & (CLICK | DRAG)) != 0u32 {
+        true -> {
+            ui.capture = ui.hit;
+            ui.owner_sense = ui.hit_sense;
+        },
+        false -> {}
+    };
+}
+
+machine track(
+    ui: @mutable Ui
+) {
+    let dx: i32 = |geo|::sub_i32(ui.input.x, ui.start_x);
+    let dy: i32 = |geo|::sub_i32(ui.input.y, ui.start_y);
+    let beyond: bool8 = dx >= 3 || dx <= -3 || dy >= 3 || dy <= -3;
+    ui.dx = dx;
+    ui.dy = dy;
+    match !ui.dragging && (ui.owner_sense & DRAG) != 0u32 && beyond {
+        true -> {
+            ui.dragging = true;
+            ui.started = true;
+        },
+        false -> {}
+    };
+    match !ui.input.down {
+        true -> {
+            ui.released = ui.capture;
+            match !ui.dragging && ui.hit == ui.capture && (ui.owner_sense & CLICK) != 0u32 {
+                true -> {
+                    ui.clicked = ui.capture;
+                },
+                false -> {}
+            };
+            ui.capture = 0u64;
+        },
+        false -> {}
+    };
+}
+
+machine keys(
+    ui: @mutable Ui
+) {
+    match {
+        ui.input.shift && ui.input.tab -> {
+            ui.focus = match ui.prev_tab != 0u64 {
+                true -> ui.prev_tab,
+                false -> ui.last_tab
+            };
+        },
+        ui.input.tab -> {
+            ui.focus = match ui.next_tab != 0u64 {
+                true -> ui.next_tab,
+                false -> ui.first_tab
+            };
+        },
+        ui.input.activate -> {
+            ui.clicked = ui.focus;
+        },
+        _ -> {}
+    };
+}
+
+public machine resolve(
+    ui: @mutable Ui
+) {
+    match !ui.resolved {
+        true -> {
+            ui.resolved = true;
+            match {
+                ui.input.cancel -> {
+                    ui.capture = 0u64;
+                    ui.focus = 0u64;
+                    ui.dragging = false;
+                    ui.drag_payload_kind = 0u32;
+                    ui.drag_payload_id = 0u64;
+                },
+                ui.input.down && !ui.previous_down -> press(ui),
+                ui.capture != 0u64 -> track(ui),
+                !ui.input.down -> keys(ui),
+                _ -> {}
+            };
+            match ui.capture == 0u64 && ui.released == 0u64 {
+                true -> {
+                    ui.dragging = false;
+                    ui.owner_sense = 0u32;
+                    ui.drag_payload_kind = 0u32;
+                    ui.drag_payload_id = 0u64;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+}
+
+public machine set_drag_payload(
+    ui: @mutable Ui,
+    kind: u32,
+    id: u64
+) {
+    ui.drag_payload_kind = kind;
+    ui.drag_payload_id = id;
+}
+
+public machine clear_drag_payload(
+    ui: @mutable Ui
+) {
+    ui.drag_payload_kind = 0u32;
+    ui.drag_payload_id = 0u64;
+}
+
+public machine shortcut_pressed(
+    ui: @Ui,
+    key_code: u32,
+    mods: u32
+) -> bool8 {
+    ui.input.key_code != 0u32 && ui.input.key_code == key_code && ui.input.key_mods == mods
+}
+
+public machine pointer_just_pressed(
+    ui: @Ui
+) -> bool8 {
+    ui.input.down && !ui.previous_down
+}
+
+public machine hit_any(
+    ui: @Ui
+) -> bool8 {
+    ui.hit != 0u64 || ui.capture != 0u64
+}
+
+public machine response(
+    ui: @Ui,
+    slot: @Slot
+) -> Response {
+    let active: bool8 = ui.resolved && slot.tick == ui.tick && slot.rank != 0u64;
+    let captured: bool8 = ui.capture == slot.rank;
+    let released: bool8 = ui.released == slot.rank;
+    let focused: bool8 = ui.focus == slot.rank;
+    let omitted: bool8 = ui.resolved && slot.rank != 0u64 && (slot.tick +% 1u64) == ui.tick;
+    let result: Response = match active {
+        false -> Response {
+                cancelled: omitted && ui.previous_capture == slot.rank,
+                lost_focus: omitted && ui.previous_focus == slot.rank,
+                ..
+            },
+        true ->
+            Response {
+                rect: slot.area,
+                visible: slot.visible,
+                inside: |geo|::contains (slot.visible, ui.input.x, ui.input.y),
+                hovered: ui.hit == slot.rank && (captured || ui.capture == 0u64),
+                pressed: captured,
+                clicked: ui.clicked == slot.rank && (slot.sense & CLICK) != 0u32,
+                released: released,
+                dragged: captured && ui.dragging,
+                drag_started: (captured || released) && ui.started,
+                drag_stopped: released && ui.dragging,
+                focused: focused,
+                gained_focus: focused && !slot.was_focused,
+                lost_focus: !focused && slot.was_focused,
+                cancelled: slot.was_pressed && !captured && !released,
+                changed: false,
+                wheel_y: match ui.wheel_hit == slot.rank {
+                    true -> ui.input.wheel_y,
+                    false -> 0
+                },
+                dx: match captured || released {
+                    true -> ui.dx,
+                    false -> 0
+                },
+                dy: match captured || released {
+                    true -> ui.dy,
+                    false -> 0
+                }
+            }
+    };
+    result
+}
+
+public machine recycle(
+    slot: @mutable Slot
+) {
+    slot.rank = 0u64;
+    slot.tick = 0u64;
+}
+
+public machine mark_changed(
+    response: @mutable Response
+) {
+    response.changed = true;
+}

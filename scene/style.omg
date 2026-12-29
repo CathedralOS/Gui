@@ -1,0 +1,221 @@
+// Pure freestanding visual style PODs: RGBA color helpers, per-corner radii, gradients,
+// borders, analytic Gaussian rounded-box shadows, frosted-glass blur, and swappable Theme tokens.
+use {omega}/language/core/numeric/numeric_conversion.omg as cv;
+use {gui_core}/geometry.omg as geo;
+
+public const GRADIENT_NONE: u32 = 0u32;
+public const GRADIENT_VERTICAL: u32 = 1u32;
+public const GRADIENT_HORIZONTAL: u32 = 2u32;
+public const GRADIENT_RADIAL: u32 = 3u32;
+
+public data Radii [copy] {
+    tl: f32;
+    tr: f32;
+    br: f32;
+    bl: f32;
+}
+
+public data Border [copy] {
+    width: f32;
+    rgba: u32;
+}
+
+public data Shadow [copy] {
+    blur: f32;
+    dx: f32;
+    dy: f32;
+    rgba: u32;
+}
+
+public data BoxStyle [copy] {
+    fill_rgba: u32;
+    fill_rgba_end: u32;
+    gradient: u32;
+    radii: Radii;
+    border: Border;
+    shadow: Shadow;
+    glass_blur: f32;
+    opacity: f32;
+}
+
+// Swappable studio design-token POD (zero hardcoded style in layout or behaviors).
+public data Theme [copy] {
+    bg_canvas: u32;
+    panel_fill: u32;
+    panel_fill_end: u32;
+    glass_fill: u32;
+    glass_border: u32;
+    glass_blur: f32;
+    control_fill: u32;
+    control_hover: u32;
+    control_active: u32;
+    control_border: u32;
+    accent_fill: u32;
+    accent_border: u32;
+    accent_text: u32;
+    warm_fill: u32;
+    warm_border: u32;
+    text_primary: u32;
+    text_secondary: u32;
+    text_muted: u32;
+    shadow_rgba: u32;
+    radius_sm: f32;
+    radius_md: f32;
+    radius_lg: f32;
+    radius_pill: f32;
+}
+
+public machine rgba(
+    r: u32,
+    g: u32,
+    b: u32,
+    a: u32
+) -> u32 {
+    ((r & 255u32) << 24u32) | ((g & 255u32) << 16u32) | ((b & 255u32) << 8u32) | (a & 255u32)
+}
+
+public machine with_alpha(
+    color: u32,
+    a: u32
+) -> u32 {
+    (color & 0xFFFF_FF00u32) | (a & 255u32)
+}
+
+public machine scale_alpha(
+    color: u32,
+    factor: f32
+) -> u32 {
+    let a0: u32 = color & 255u32;
+    let f: f32 = |geo|::clamp_f32(factor, 0.0f32, 1.0f32);
+    let a1: i32 = |geo|::f32_to_i32((a0 as f32) * f + 0.5f32);
+    let a_clamped: u32 = |cv|::narrow_i32_to_u32_saturating(|geo|::clamp_i32(a1, 0, 255));
+    (color & 0xFFFF_FF00u32) | a_clamped
+}
+
+public machine lerp_rgba(
+    c0: u32,
+    c1: u32,
+    raw_t: f32
+) -> u32 {
+    let t: f32 = |geo|::clamp_f32(raw_t, 0.0f32, 1.0f32);
+    let inv: f32 = 1.0f32 - t;
+    let r: i32 = |geo|::f32_to_i32(|geo|::u32_to_f32((c0 >> 24u32) & 255u32) * inv + |geo|::u32_to_f32((c1 >> 24u32) & 255u32) * t + 0.5f32);
+    let g: i32 = |geo|::f32_to_i32(|geo|::u32_to_f32((c0 >> 16u32) & 255u32) * inv + |geo|::u32_to_f32((c1 >> 16u32) & 255u32) * t + 0.5f32);
+    let b: i32 = |geo|::f32_to_i32(|geo|::u32_to_f32((c0 >> 8u32) & 255u32) * inv + |geo|::u32_to_f32((c1 >> 8u32) & 255u32) * t + 0.5f32);
+    let a: i32 = |geo|::f32_to_i32(|geo|::u32_to_f32(c0 & 255u32) * inv + |geo|::u32_to_f32(c1 & 255u32) * t + 0.5f32);
+    rgba(
+        |cv|::narrow_i32_to_u32_saturating(|geo|::clamp_i32(r, 0, 255)),
+        |cv|::narrow_i32_to_u32_saturating(|geo|::clamp_i32(g, 0, 255)),
+        |cv|::narrow_i32_to_u32_saturating(|geo|::clamp_i32(b, 0, 255)),
+        |cv|::narrow_i32_to_u32_saturating(|geo|::clamp_i32(a, 0, 255))
+    )
+}
+
+public machine radii_all(
+    r: f32
+) -> Radii {
+    let c: f32 = match r > 0.0f32 {
+        true -> r,
+        false -> 0.0f32
+    };
+    Radii { tl: c, tr: c, br: c, bl: c }
+}
+
+public machine radii_top(
+    r: f32
+) -> Radii {
+    let c: f32 = match r > 0.0f32 {
+        true -> r,
+        false -> 0.0f32
+    };
+    Radii { tl: c, tr: c, br: 0.0f32, bl: 0.0f32 }
+}
+
+public machine solid_box(
+    fill: u32,
+    radius: f32
+) -> BoxStyle {
+    BoxStyle {
+        fill_rgba: fill,
+        fill_rgba_end: fill,
+        gradient: GRADIENT_NONE,
+        radii: radii_all(radius),
+        border: Border { width: 0.0f32, rgba: 0u32 },
+        shadow: Shadow { blur: 0.0f32, dx: 0.0f32, dy: 0.0f32, rgba: 0u32 },
+        glass_blur: 0.0f32,
+        opacity: 1.0f32
+    }
+}
+
+public machine bordered_box(
+    fill: u32,
+    radius: f32,
+    border_w: f32,
+    border_rgba: u32
+) -> BoxStyle {
+    BoxStyle {
+        fill_rgba: fill,
+        fill_rgba_end: fill,
+        gradient: GRADIENT_NONE,
+        radii: radii_all(radius),
+        border: Border { width: border_w, rgba: border_rgba },
+        shadow: Shadow { blur: 0.0f32, dx: 0.0f32, dy: 0.0f32, rgba: 0u32 },
+        glass_blur: 0.0f32,
+        opacity: 1.0f32
+    }
+}
+
+public machine glass_box(
+    tint_rgba: u32,
+    radius: f32,
+    border_rgba: u32,
+    shadow_blur: f32,
+    shadow_dy: f32,
+    shadow_rgba: u32
+) -> BoxStyle {
+    BoxStyle {
+        fill_rgba: tint_rgba,
+        fill_rgba_end: tint_rgba,
+        gradient: GRADIENT_NONE,
+        radii: radii_all(radius),
+        border: Border { width: 1.0f32, rgba: border_rgba },
+        shadow: Shadow {
+            blur: shadow_blur,
+            dx: 0.0f32,
+            dy: shadow_dy,
+            rgba: shadow_rgba
+        },
+        glass_blur: 1.0f32,
+        opacity: 1.0f32
+    }
+}
+
+// Default CathedralOS Dark Hardware Studio theme (frosted navy glass + mint/amber hardware accents).
+public machine theme_studio_dark(
+) -> Theme {
+    Theme {
+        bg_canvas: rgba(15u32, 18u32, 26u32, 255u32),
+        panel_fill: rgba(16u32, 21u32, 31u32, 228u32),
+        panel_fill_end: rgba(12u32, 16u32, 24u32, 236u32),
+        glass_fill: rgba(15u32, 20u32, 30u32, 198u32),
+        glass_border: rgba(128u32, 162u32, 212u32, 92u32),
+        glass_blur: 1.0f32,
+        control_fill: rgba(34u32, 44u32, 62u32, 220u32),
+        control_hover: rgba(54u32, 70u32, 98u32, 238u32),
+        control_active: rgba(28u32, 114u32, 92u32, 232u32),
+        control_border: rgba(126u32, 156u32, 204u32, 86u32),
+        accent_fill: rgba(28u32, 116u32, 94u32, 232u32),
+        accent_border: rgba(96u32, 247u32, 200u32, 210u32),
+        accent_text: rgba(234u32, 255u32, 247u32, 255u32),
+        warm_fill: rgba(178u32, 118u32, 36u32, 224u32),
+        warm_border: rgba(246u32, 194u32, 96u32, 220u32),
+        text_primary: rgba(232u32, 240u32, 252u32, 255u32),
+        text_secondary: rgba(164u32, 184u32, 212u32, 255u32),
+        text_muted: rgba(114u32, 134u32, 162u32, 255u32),
+        shadow_rgba: rgba(0u32, 0u32, 0u32, 140u32),
+        radius_sm: 6.0f32,
+        radius_md: 10.0f32,
+        radius_lg: 14.0f32,
+        radius_pill: 999.0f32
+    }
+}

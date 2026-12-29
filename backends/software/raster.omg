@@ -1,0 +1,530 @@
+// Pure-Omega CPU Software Rasterizer for the 24-word `GUI2` Display List (`reaches none`).
+// Renders the exact same DisplayList consumed by Metal and WebGPU/WebGL2:
+//   - Per-corner analytic SDF rounded boxes with gradients & crisp 1px borders
+//   - Analytic Gaussian rounded-box shadows
+//   - Frosted-glass backdrop blur sampling the underlying RGBA8 framebuffer
+//   - Tinted premultiplied atlas glyphs & vector icons
+//   - Analytic rounded-rect clipping
+use {omega}/language/core/float/float.omg;
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/numeric/numeric_conversion.omg as cv;
+use {gui_core}/geometry.omg as geo;
+use {gui_scene}/atlas.omg as atl;
+use {gui_scene}/display_list.omg as dl;
+use {gui_scene}/style.omg as st;
+
+machine unpack_u16_lo_16(
+    w: u32
+) -> f32 {
+    |geo|::u32_to_f32(w & 0xFFFFu32) * 0.0625f32
+}
+
+machine unpack_u16_hi_16(
+    w: u32
+) -> f32 {
+    |geo|::u32_to_f32((w >> 16u32) & 0xFFFFu32) * 0.0625f32
+}
+
+machine max_f32(
+    a: f32,
+    b: f32
+) -> f32 {
+    transition a > b {
+        true -> a,
+        false -> b
+    }
+}
+
+machine min_f32(
+    a: f32,
+    b: f32
+) -> f32 {
+    transition a < b {
+        true -> a,
+        false -> b
+    }
+}
+
+machine abs_f32(
+    x: f32
+) -> f32 {
+    transition x < 0.0f32 {
+        true -> 0.0f32 - x,
+        false -> x
+    }
+}
+
+machine sqrt_f32(
+    x: f32
+) -> f32 {
+    let out: f32 = match x <= 0.0f32 {
+        true -> 0.0f32,
+        false -> (|math|::sqrt_f64(x as f64)) as f32
+    };
+    out
+}
+
+machine sdf_rounded_box(
+    px: f32,
+    py: f32,
+    hx: f32,
+    hy: f32,
+    rtl: f32,
+    rtr: f32,
+    rbr: f32,
+    rbl: f32
+) -> f32 {
+    let r_top: f32 = match px < 0.0f32 {
+        true -> rtl,
+        false -> rtr
+    };
+    let r_bot: f32 = match px < 0.0f32 {
+        true -> rbl,
+        false -> rbr
+    };
+    let r_raw: f32 = match py < 0.0f32 {
+        true -> r_top,
+        false -> r_bot
+    };
+    let r: f32 = min_f32(r_raw, min_f32(hx, hy));
+    let qx: f32 = abs_f32(px) - hx + r;
+    let qy: f32 = abs_f32(py) - hy + r;
+    let mx: f32 = max_f32(qx, 0.0f32);
+    let my: f32 = max_f32(qy, 0.0f32);
+    let outside: f32 = sqrt_f32(mx * mx + my * my);
+    let inside: f32 = min_f32(max_f32(qx, qy), 0.0f32);
+    outside + inside - r
+}
+
+// Fast smooth erf approximation for analytic Gaussian rounded-box shadows.
+machine fast_erf(
+    x: f32
+) -> f32 {
+    let s: f32 = match x < 0.0f32 {
+        true -> -1.0f32,
+        false -> 1.0f32
+    };
+    let a: f32 = abs_f32(x);
+    let t: f32 = 1.0f32 / (1.0f32 + 0.3275911f32 * a);
+    let poly: f32 = t * (0.2548296f32 + t * (-0.2844967f32 + t * (1.4214137f32 + t * (-1.4531520f32 + t * 1.0614054f32))));
+    // exp(-a^2) via 1 / (1 + a^2 + 0.5*a^4 + 0.1667*a^6) — smooth, strictly monotonic, zero libm.
+    let a2: f32 = a * a;
+    let a4: f32 = a2 * a2;
+    let a6: f32 = a4 * a2;
+    let exp_neg: f32 = 1.0f32 / (1.0f32 + a2 + 0.5f32 * a4 + 0.1667f32 * a6 + 0.0417f32 * a4 * a4);
+    s * (1.0f32 - poly * exp_neg)
+}
+
+machine blend_pixel(
+    dst: @mutable [u8],
+    off: u64,
+    sr: f32,
+    sg: f32,
+    sb: f32,
+    sa: f32
+) {
+    match sa > 0.002f32 && dst.length >= 4u64 && off <= dst.length - 4u64 {
+        true -> {
+            let p: @mutable [u8] = @mutable dst[off..(off + 4u64)];
+            let a: f32 = |geo|::clamp_f32(sa, 0.0f32, 1.0f32);
+            let inv: f32 = 1.0f32 - a;
+            let dr: f32 = |geo|::u32_to_f32(p[0] as u32);
+            let dg: f32 = |geo|::u32_to_f32(p[1] as u32);
+            let db: f32 = |geo|::u32_to_f32(p[2] as u32);
+            let da: f32 = |geo|::u32_to_f32(p[3] as u32);
+            p[0] = |cv|::narrow_i32_to_u8_saturating(|geo|::clamp_i32(|geo|::f32_to_i32(sr * a + dr * inv + 0.5f32), 0, 255));
+            p[1] = |cv|::narrow_i32_to_u8_saturating(|geo|::clamp_i32(|geo|::f32_to_i32(sg * a + dg * inv + 0.5f32), 0, 255));
+            p[2] = |cv|::narrow_i32_to_u8_saturating(|geo|::clamp_i32(|geo|::f32_to_i32(sb * a + db * inv + 0.5f32), 0, 255));
+            p[3] = |cv|::narrow_i32_to_u8_saturating(|geo|::clamp_i32(|geo|::f32_to_i32(255.0f32 * a + da * inv + 0.5f32), 0, 255));
+        },
+        false -> {}
+    };
+}
+
+machine px_ch(
+    buf: @[u8],
+    off: u64,
+    ch: u64
+) -> f32 {
+    let idx: u64 = off +| ch;
+    let out: f32 = match idx < buf.length {
+        true -> |geo|::u32_to_f32(buf[idx] as u32),
+        false -> 0.0f32
+    };
+    out
+}
+
+// 9-tap frosted backdrop sample directly from the underlying framebuffer (CPU glass blur approximation).
+machine sample_glass_blur(
+    dst: @mutable [u8],
+    fb_w: i32,
+    fb_h: i32,
+    px: i32,
+    py: i32,
+    tint_r: f32,
+    tint_g: f32,
+    tint_b: f32,
+    tint_a: f32,
+    mask: f32,
+    off: u64
+) {
+    let rad: i32 = 4;
+    let x0: u64 = |cv|::narrow_i32_to_u64_saturating(|geo|::clamp_i32(px -| rad, 0, fb_w -| 1));
+    let x1: u64 = |cv|::narrow_i32_to_u64_saturating(|geo|::clamp_i32(px, 0, fb_w -| 1));
+    let x2: u64 = |cv|::narrow_i32_to_u64_saturating(|geo|::clamp_i32(px +| rad, 0, fb_w -| 1));
+    let y0: u64 = |cv|::narrow_i32_to_u64_saturating(|geo|::clamp_i32(py -| rad, 0, fb_h -| 1));
+    let y1: u64 = |cv|::narrow_i32_to_u64_saturating(|geo|::clamp_i32(py, 0, fb_h -| 1));
+    let y2: u64 = |cv|::narrow_i32_to_u64_saturating(|geo|::clamp_i32(py +| rad, 0, fb_h -| 1));
+    let stride: u64 = |cv|::narrow_i32_to_u64_saturating(fb_w) *| 4u64;
+    let o0: u64 = y0 *| stride +| x0 *| 4u64;
+    let o1: u64 = y0 *| stride +| x2 *| 4u64;
+    let o2: u64 = y1 *| stride +| x1 *| 4u64;
+    let o3: u64 = y2 *| stride +| x0 *| 4u64;
+    let o4: u64 = y2 *| stride +| x2 *| 4u64;
+    let br: f32 = (px_ch(@$dst, o0, 0u64) + px_ch(@$dst, o1, 0u64) + px_ch(@$dst, o2, 0u64) * 2.0f32 + px_ch(@$dst, o3, 0u64) + px_ch(@$dst, o4, 0u64)) * (1.0f32 / 6.0f32);
+    let bg: f32 = (px_ch(@$dst, o0, 1u64) + px_ch(@$dst, o1, 1u64) + px_ch(@$dst, o2, 1u64) * 2.0f32 + px_ch(@$dst, o3, 1u64) + px_ch(@$dst, o4, 1u64)) * (1.0f32 / 6.0f32);
+    let bb: f32 = (px_ch(@$dst, o0, 2u64) + px_ch(@$dst, o1, 2u64) + px_ch(@$dst, o2, 2u64) * 2.0f32 + px_ch(@$dst, o3, 2u64) + px_ch(@$dst, o4, 2u64)) * (1.0f32 / 6.0f32);
+    let inv_t: f32 = 1.0f32 - tint_a;
+    let cr: f32 = br * inv_t + tint_r * tint_a;
+    let cg: f32 = bg * inv_t + tint_g * tint_a;
+    let cb: f32 = bb * inv_t + tint_b * tint_a;
+    blend_pixel(dst, off, cr, cg, cb, mask);
+}
+
+data UnpackedInst [copy] {
+    rx: f32;
+    ry: f32;
+    rw: f32;
+    rh: f32;
+    cx: f32;
+    cy: f32;
+    cw: f32;
+    ch: f32;
+    rtl: f32;
+    rtr: f32;
+    rbr: f32;
+    rbl: f32;
+    border_w: f32;
+    shadow_blur: f32;
+    fill0: u32;
+    fill1: u32;
+    border_rgba: u32;
+    shadow_rgba: u32;
+    u0: f32;
+    v0: f32;
+    u1: f32;
+    v1: f32;
+    kind: u32;
+    flags: u32;
+    opacity: f32;
+    clip_radius: f32;
+}
+
+machine unpack_inst(
+    words: @[u32],
+    base: u64
+) -> UnpackedInst
+    requires words.length >= 24u64 && base <= words.length - 24u64
+{
+    let w: @[u32] = @words[base..(base + 24u64)];
+    let w8: u32 = w[8];
+    let w9: u32 = w[9];
+    let w10: u32 = w[10];
+    let w20: u32 = w[20];
+    let w21: u32 = w[21];
+    let w22: u32 = w[22];
+    UnpackedInst {
+        rx: |float|::from_bits(w[0]),
+        ry: |float|::from_bits(w[1]),
+        rw: |float|::from_bits(w[2]),
+        rh: |float|::from_bits(w[3]),
+        cx: |float|::from_bits(w[4]),
+        cy: |float|::from_bits(w[5]),
+        cw: |float|::from_bits(w[6]),
+        ch: |float|::from_bits(w[7]),
+        rtl: unpack_u16_lo_16(w8),
+        rtr: unpack_u16_hi_16(w8),
+        rbr: unpack_u16_lo_16(w9),
+        rbl: unpack_u16_hi_16(w9),
+        border_w: unpack_u16_lo_16(w10),
+        shadow_blur: unpack_u16_hi_16(w10),
+        fill0: w[12],
+        fill1: w[13],
+        border_rgba: w[14],
+        shadow_rgba: w[15],
+        u0: |float|::from_bits(w[16]),
+        v0: |float|::from_bits(w[17]),
+        u1: |float|::from_bits(w[18]),
+        v1: |float|::from_bits(w[19]),
+        kind: w20 & 255u32,
+        flags: w20 & 0xFFFF_FF00u32,
+        opacity: |geo|::u32_to_f32(w21 & 0xFFFFu32) * (1.0f32 / 65535.0f32),
+        clip_radius: unpack_u16_lo_16(w22)
+    }
+}
+
+machine shade_one_pixel(
+    inst: @UnpackedInst,
+    atlas_pixels: @[u8],
+    atlas_w: u32,
+    atlas_h: u32,
+    dst: @mutable [u8],
+    fb_w: i32,
+    fb_h: i32,
+    px: i32,
+    py: i32
+) {
+    let fx: f32 = |geo|::i32_to_f32(px) + 0.5f32;
+    let fy: f32 = |geo|::i32_to_f32(py) + 0.5f32;
+    let clip_mask: f32 = match inst.clip_radius > 0.01f32 {
+        false -> 1.0f32,
+        true -> {
+            let cd: f32 = sdf_rounded_box(
+                fx - (inst.cx + inst.cw * 0.5f32),
+                fy - (inst.cy + inst.ch * 0.5f32),
+                inst.cw * 0.5f32,
+                inst.ch * 0.5f32,
+                inst.clip_radius,
+                inst.clip_radius,
+                inst.clip_radius,
+                inst.clip_radius
+            );
+            |geo|::clamp_f32(0.5f32 - cd, 0.0f32, 1.0f32)
+        }
+    };
+    let off: u64 = (|cv|::narrow_i32_to_u64_saturating(py) *| |cv|::narrow_i32_to_u64_saturating(fb_w) +| |cv|::narrow_i32_to_u64_saturating(px)) *| 4u64;
+    match clip_mask > 0.002f32 {
+        false -> {},
+        true ->
+            match {
+                inst.kind == |dl|::PRIM_SDF_SHADOW -> {
+                    // For PRIM_SDF_SHADOW, u0/v0/u1/v1 carry the original caster rect (x, y, w, h).
+                    let bx: f32 = inst.u0;
+                    let by: f32 = inst.v0;
+                    let bw: f32 = inst.u1;
+                    let bh: f32 = inst.v1;
+                    let sigma: f32 = max_f32(0.5f32, inst.shadow_blur * 0.5f32);
+                    let dist: f32 = sdf_rounded_box(
+                        fx - (bx + bw * 0.5f32),
+                        fy - (by + bh * 0.5f32),
+                        bw * 0.5f32,
+                        bh * 0.5f32,
+                        inst.rtl,
+                        inst.rtr,
+                        inst.rbr,
+                        inst.rbl
+                    );
+                    let cov: f32 = 0.5f32 * (1.0f32 - fast_erf(dist / (sigma * 1.41421356f32)));
+                    let sr: f32 = |geo|::u32_to_f32((inst.shadow_rgba >> 24u32) & 255u32);
+                    let sg: f32 = |geo|::u32_to_f32((inst.shadow_rgba >> 16u32) & 255u32);
+                    let sb: f32 = |geo|::u32_to_f32((inst.shadow_rgba >> 8u32) & 255u32);
+                    let sa: f32 = |geo|::u32_to_f32(inst.shadow_rgba & 255u32) * (1.0f32 / 255.0f32) * cov * inst.opacity * clip_mask;
+                    blend_pixel(dst, off, sr, sg, sb, sa);
+                },
+                inst.kind == |dl|::PRIM_ATLAS_ALPHA -> {
+                    let tx: f32 = (fx - inst.rx) / inst.rw;
+                    let ty: f32 = (fy - inst.ry) / inst.rh;
+                    let u: f32 = inst.u0 + (inst.u1 - inst.u0) * tx;
+                    let v: f32 = inst.v0 + (inst.v1 - inst.v0) * ty;
+                    let aw_i: i32 = |geo|::max_i32(1, |cv|::narrow_u32_to_i32_saturating(atlas_w));
+                    let ah_i: i32 = |geo|::max_i32(1, |cv|::narrow_u32_to_i32_saturating(atlas_h));
+                    let ax: u64 = |cv|::narrow_i32_to_u64_saturating(|geo|::clamp_i32(|geo|::f32_to_i32(u * |geo|::u32_to_f32(atlas_w)), 0, aw_i -| 1));
+                    let ay: u64 = |cv|::narrow_i32_to_u64_saturating(|geo|::clamp_i32(|geo|::f32_to_i32(v * |geo|::u32_to_f32(atlas_h)), 0, ah_i -| 1));
+                    let aoff: u64 = (ay *| (atlas_w as u64) +| ax) *| 4u64 +| 3u64;
+                    let cov: f32 = match aoff < atlas_pixels.length {
+                        true -> |geo|::u32_to_f32(atlas_pixels[aoff] as u32) * (1.0f32 / 255.0f32),
+                        false -> 0.0f32
+                    };
+                    let tr: f32 = |geo|::u32_to_f32((inst.fill0 >> 24u32) & 255u32);
+                    let tg: f32 = |geo|::u32_to_f32((inst.fill0 >> 16u32) & 255u32);
+                    let tb: f32 = |geo|::u32_to_f32((inst.fill0 >> 8u32) & 255u32);
+                    let ta: f32 = |geo|::u32_to_f32(inst.fill0 & 255u32) * (1.0f32 / 255.0f32) * cov * inst.opacity * clip_mask;
+                    blend_pixel(dst, off, tr, tg, tb, ta);
+                },
+                inst.kind == |dl|::PRIM_ATLAS_RGBA -> {
+                    let tx: f32 = (fx - inst.rx) / inst.rw;
+                    let ty: f32 = (fy - inst.ry) / inst.rh;
+                    let u: f32 = inst.u0 + (inst.u1 - inst.u0) * tx;
+                    let v: f32 = inst.v0 + (inst.v1 - inst.v0) * ty;
+                    let aw_i: i32 = |geo|::max_i32(1, |cv|::narrow_u32_to_i32_saturating(atlas_w));
+                    let ah_i: i32 = |geo|::max_i32(1, |cv|::narrow_u32_to_i32_saturating(atlas_h));
+                    let ax: u64 = |cv|::narrow_i32_to_u64_saturating(|geo|::clamp_i32(|geo|::f32_to_i32(u * |geo|::u32_to_f32(atlas_w)), 0, aw_i -| 1));
+                    let ay: u64 = |cv|::narrow_i32_to_u64_saturating(|geo|::clamp_i32(|geo|::f32_to_i32(v * |geo|::u32_to_f32(atlas_h)), 0, ah_i -| 1));
+                    let aoff: u64 = (ay *| (atlas_w as u64) +| ax) *| 4u64;
+                    let sr: f32 = px_ch(atlas_pixels, aoff, 0u64);
+                    let sg: f32 = px_ch(atlas_pixels, aoff, 1u64);
+                    let sb: f32 = px_ch(atlas_pixels, aoff, 2u64);
+                    let sa: f32 = px_ch(atlas_pixels, aoff, 3u64) * (1.0f32 / 255.0f32) * inst.opacity * clip_mask;
+                    blend_pixel(dst, off, sr, sg, sb, sa);
+                },
+                _ -> {
+                    // PRIM_SDF_BOX or PRIM_GLASS_BLUR
+                    let lx: f32 = fx - (inst.rx + inst.rw * 0.5f32);
+                    let ly: f32 = fy - (inst.ry + inst.rh * 0.5f32);
+                    let dist: f32 = sdf_rounded_box(lx, ly, inst.rw * 0.5f32, inst.rh * 0.5f32, inst.rtl, inst.rtr, inst.rbr, inst.rbl);
+                    let shape_cov: f32 = |geo|::clamp_f32(0.5f32 - dist, 0.0f32, 1.0f32);
+                    match shape_cov > 0.002f32 {
+                        false -> {},
+                        true -> {
+                            let grad_t: f32 = match {
+                                (inst.flags & |dl|::FLAG_GRAD_VERT) != 0u32 -> |geo|::clamp_f32((fy - inst.ry) / inst.rh, 0.0f32, 1.0f32),
+                                (inst.flags & |dl|::FLAG_GRAD_HORIZ) != 0u32 -> |geo|::clamp_f32((fx - inst.rx) / inst.rw, 0.0f32, 1.0f32),
+                                _ -> 0.0f32
+                            };
+                            let fill_col: u32 = match grad_t > 0.001f32 {
+                                true -> |st|::lerp_rgba(inst.fill0, inst.fill1, grad_t),
+                                false -> inst.fill0
+                            };
+                            let fr: f32 = |geo|::u32_to_f32((fill_col >> 24u32) & 255u32);
+                            let fg: f32 = |geo|::u32_to_f32((fill_col >> 16u32) & 255u32);
+                            let fb: f32 = |geo|::u32_to_f32((fill_col >> 8u32) & 255u32);
+                            let fa: f32 = |geo|::u32_to_f32(fill_col & 255u32) * (1.0f32 / 255.0f32);
+                            let mask: f32 = shape_cov * inst.opacity * clip_mask;
+                            match inst.kind == |dl|::PRIM_GLASS_BLUR {
+                                true -> sample_glass_blur(dst, fb_w, fb_h, px, py, fr, fg, fb, fa, mask, off),
+                                false -> blend_pixel(dst, off, fr, fg, fb, fa * mask)
+                            };
+                            // Crisp inset hairline border.
+                            match inst.border_w > 0.05f32 && (inst.border_rgba & 255u32) > 0u32 {
+                                true -> {
+                                    let inner_cov: f32 = |geo|::clamp_f32(0.5f32 - (dist + inst.border_w), 0.0f32, 1.0f32);
+                                    let ring_cov: f32 = max_f32(0.0f32, shape_cov - inner_cov);
+                                    let br: f32 = |geo|::u32_to_f32((inst.border_rgba >> 24u32) & 255u32);
+                                    let bg: f32 = |geo|::u32_to_f32((inst.border_rgba >> 16u32) & 255u32);
+                                    let bb: f32 = |geo|::u32_to_f32((inst.border_rgba >> 8u32) & 255u32);
+                                    let ba: f32 = |geo|::u32_to_f32(inst.border_rgba & 255u32) * (1.0f32 / 255.0f32) * ring_cov * inst.opacity * clip_mask;
+                                    blend_pixel(dst, off, br, bg, bb, ba);
+                                },
+                                false -> {}
+                            };
+                        }
+                    };
+                }
+            }
+    };
+}
+
+machine raster_row(
+    inst: @UnpackedInst,
+    atlas_pixels: @[u8],
+    atlas_w: u32,
+    atlas_h: u32,
+    dst: @mutable [u8],
+    fb_w: i32,
+    fb_h: i32,
+    x: i32,
+    x_end: i32,
+    py: i32
+)
+    terminates?
+{
+    let active: bool8 = x < x_end;
+    match active {
+        true -> shade_one_pixel(inst, atlas_pixels, atlas_w, atlas_h, dst, fb_w, fb_h, x, py),
+        false -> {}
+    };
+    transition active {
+        true -> raster_row(inst, atlas_pixels, atlas_w, atlas_h, dst, fb_w, fb_h, x + 1, x_end, py),
+        false -> {}
+    }
+}
+
+machine raster_rect(
+    inst: @UnpackedInst,
+    atlas_pixels: @[u8],
+    atlas_w: u32,
+    atlas_h: u32,
+    dst: @mutable [u8],
+    fb_w: i32,
+    fb_h: i32,
+    x0: i32,
+    x1: i32,
+    y: i32,
+    y1: i32
+)
+    terminates?
+{
+    let active: bool8 = y < y1;
+    match active {
+        true -> raster_row(inst, atlas_pixels, atlas_w, atlas_h, dst, fb_w, fb_h, x0, x1, y),
+        false -> {}
+    };
+    transition active {
+        true -> raster_rect(inst, atlas_pixels, atlas_w, atlas_h, dst, fb_w, fb_h, x0, x1, y + 1, y1),
+        false -> {}
+    }
+}
+
+machine raster_all(
+    words: @[u32],
+    count: u64,
+    atlas_pixels: @[u8],
+    atlas_w: u32,
+    atlas_h: u32,
+    dst: @mutable [u8],
+    fb_w: i32,
+    fb_h: i32,
+    idx: u64
+)
+    terminates?
+{
+    let base: u64 = idx *| |dl|::INSTANCE_WORDS;
+    let active: bool8 = idx < count && words.length >= 24u64 && base <= words.length - 24u64;
+    match active {
+        true -> {
+            let inst: UnpackedInst = unpack_inst(words, base);
+            let rx0: i32 = |geo|::f32_to_i32(inst.rx);
+            let ry0: i32 = |geo|::f32_to_i32(inst.ry);
+            let rx1: i32 = |geo|::f32_to_i32(inst.rx + inst.rw + 0.999f32);
+            let ry1: i32 = |geo|::f32_to_i32(inst.ry + inst.rh + 0.999f32);
+            let cx0: i32 = |geo|::f32_to_i32(inst.cx);
+            let cy0: i32 = |geo|::f32_to_i32(inst.cy);
+            let cx1: i32 = |geo|::f32_to_i32(inst.cx + inst.cw + 0.999f32);
+            let cy1: i32 = |geo|::f32_to_i32(inst.cy + inst.ch + 0.999f32);
+            let x0: i32 = |geo|::max_i32(0, |geo|::max_i32(rx0, cx0));
+            let y0: i32 = |geo|::max_i32(0, |geo|::max_i32(ry0, cy0));
+            let x1: i32 = |geo|::min_i32(fb_w, |geo|::min_i32(rx1, cx1));
+            let y1: i32 = |geo|::min_i32(fb_h, |geo|::min_i32(ry1, cy1));
+            match x0 < x1 && y0 < y1 {
+                true -> raster_rect(@inst, atlas_pixels, atlas_w, atlas_h, dst, fb_w, fb_h, x0, x1, y0, y1),
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition active {
+        true -> raster_all(words, count, atlas_pixels, atlas_w, atlas_h, dst, fb_w, fb_h, idx + 1u64),
+        false -> {}
+    }
+}
+
+public machine render(
+    list: @|dl|::DisplayList,
+    words: @[u32],
+    atlas: @|atl|::Atlas,
+    atlas_pixels: @[u8],
+    dst_rgba: @mutable [u8],
+    fb_w: u32,
+    fb_h: u32
+) -> bool8
+    terminates?
+{
+    let needed: u64 = (fb_w as u64) *| (fb_h as u64) *| 4u64;
+    let ok: bool8 = fb_w > 0u32 && fb_h > 0u32 && needed <= dst_rgba.length;
+    match ok && list.count > 0u32 {
+        true ->
+            raster_all(
+                words,
+                list.count as u64,
+                atlas_pixels,
+                atlas.width,
+                atlas.height,
+                dst_rgba,
+                |cv|::narrow_u32_to_i32_saturating(fb_w),
+                |cv|::narrow_u32_to_i32_saturating(fb_h),
+                0u64
+            ),
+        false -> {}
+    };
+    ok
+}

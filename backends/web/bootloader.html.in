@@ -1,0 +1,765 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!--META-->
+<style>
+  html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: #0d1016; }
+  canvas { display: block; width: 100vw; height: 100dvh; touch-action: none; }
+  #f { display: none; }
+</style>
+<canvas id="c"></canvas>
+<input id="f" type="file">
+<script id="module" type="application/wasm">
+</script>
+<script>
+// CathedralOS/Gui Zero-DOM Wasm Bootloader.
+// Zero HTML controls, zero CSS HUDs, zero UI layout/state in JS.
+// Every pixel of UI is emitted by pure-Omega `Gui` (`GUI2` DisplayList + Atlas)
+// and rendered via WebGPU -> WebGL 2 -> Software 2D canvas.
+<!--GUI2_JS-->
+<!--SCENE3D_JS-->
+
+(function () {
+  'use strict';
+
+  const canvas = document.getElementById('c');
+  const fileInput = document.getElementById('f');
+  const WEBGPU_TIMEOUT_MS = 2000;
+
+  function withTimeout(promise, ms, label) {
+    let timer = null;
+    const timeout = new Promise(function (_, reject) {
+      timer = setTimeout(function () { reject(new Error(label + ' timed out')); }, ms);
+    });
+    return Promise.race([Promise.resolve(promise), timeout]).then(
+      function (v) { clearTimeout(timer); return v; },
+      function (e) { clearTimeout(timer); throw e; }
+    );
+  }
+
+  function decodeBase64(b64) {
+    const bin = atob(b64.replace(/\s+/g, ''));
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  // --- WebGPU Host (Optional 3D Scene -> Offscreen -> Dual-Kawase -> GUI2) ---
+  async function initWebGPUHost(cvs, onLost) {
+    if (!navigator.gpu) return null;
+    let device = null, ctx = null, sceneTex = null, bgTex = null, bgW = 1, bgH = 1;
+    let gui2 = null, scene3d = null, rtW = 0, rtH = 0;
+    let disposed = false, failed = false, firstFrameChecked = false;
+    function cleanup() {
+      disposed = true;
+      if (scene3d && scene3d.destroy) try { scene3d.destroy(); } catch (_) {}
+      if (gui2 && gui2.destroy) try { gui2.destroy(); } catch (_) {}
+      if (sceneTex) try { sceneTex.destroy(); } catch (_) {}
+      if (bgTex) try { bgTex.destroy(); } catch (_) {}
+      if (ctx) try { ctx.unconfigure(); } catch (_) {}
+      if (device) try { device.destroy(); } catch (_) {}
+    }
+    function triggerLost(reason) {
+      if (failed || disposed) return;
+      failed = true;
+      cleanup();
+      if (onLost) onLost(reason);
+    }
+    try {
+      const adapter = await withTimeout(navigator.gpu.requestAdapter(), WEBGPU_TIMEOUT_MS, 'WebGPU adapter');
+      if (!adapter) return null;
+      device = await withTimeout(adapter.requestDevice(), WEBGPU_TIMEOUT_MS, 'WebGPU device');
+      ctx = cvs.getContext('webgpu');
+      if (!ctx) { cleanup(); return null; }
+      const format = navigator.gpu.getPreferredCanvasFormat();
+      ctx.configure({ device: device, format: format, alphaMode: 'opaque' });
+      gui2 = createWebGPUGui2(device, format);
+      if (typeof createScene3DWebGPU === 'function') {
+        scene3d = createScene3DWebGPU(device, format);
+      }
+      bgTex = device.createTexture({
+        size: [1, 1], format: 'rgba8unorm',
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST
+      });
+      device.queue.writeTexture({ texture: bgTex }, new Uint8Array([13, 16, 22, 255]), { bytesPerRow: 4, rowsPerImage: 1 }, { width: 1, height: 1 });
+      device.lost.then(function (info) { triggerLost(info && info.message ? info.message : 'device lost'); });
+      device.addEventListener('uncapturederror', function (ev) {
+        triggerLost(ev.error && ev.error.message ? ev.error.message : String(ev));
+      });
+      function ensureTargets(pW, pH) {
+        if (pW === rtW && pH === rtH && sceneTex) return;
+        rtW = Math.max(1, pW); rtH = Math.max(1, pH);
+        if (sceneTex) sceneTex.destroy();
+        sceneTex = device.createTexture({
+          size: [rtW, rtH], format: format,
+          usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING
+        });
+        if (scene3d && scene3d.resize) scene3d.resize(rtW, rtH);
+      }
+      return {
+        backendCode: 1,
+        destroy: cleanup,
+        render: function (app, state, pixelsPtr, logicalW, logicalH, dirtyMask, physW, physH, dpr) {
+          if (disposed || failed) return;
+          const validate = !firstFrameChecked;
+          if (validate) {
+            firstFrameChecked = true;
+            try { device.pushErrorScope('validation'); device.pushErrorScope('internal'); } catch (_) {}
+          }
+          try {
+            const swapTex = ctx.getCurrentTexture();
+            if (!swapTex || swapTex.width <= 0 || swapTex.height <= 0) throw new Error('swapchain unavailable');
+            const pW = swapTex.width, pH = swapTex.height;
+            ensureTargets(pW, pH);
+            const mem = app.memory.buffer;
+            let hasSceneBg = false;
+            let sceneSrc = sceneTex;
+            const hasMesh = scene3d && typeof app.mesh_uniforms_ptr === 'function';
+            const enc = device.createCommandEncoder();
+            if (hasMesh && scene3d.isActive(app, state, mem)) {
+              scene3d.renderTo(enc, sceneTex, app, state, mem, dirtyMask, pW, pH);
+              hasSceneBg = true;
+            } else if (pixelsPtr > 0 && logicalW > 0 && logicalH > 0 && ((dirtyMask & 1) !== 0 || bgW !== logicalW || bgH !== logicalH)) {
+              if (logicalW !== bgW || logicalH !== bgH) {
+                bgTex.destroy();
+                bgW = logicalW; bgH = logicalH;
+                bgTex = device.createTexture({
+                  size: [bgW, bgH], format: 'rgba8unorm',
+                  usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST
+                });
+              }
+              device.queue.writeTexture(
+                { texture: bgTex },
+                new Uint8Array(mem, pixelsPtr, bgW * bgH * 4),
+                { bytesPerRow: bgW * 4, rowsPerImage: bgH },
+                { width: bgW, height: bgH }
+              );
+              sceneSrc = bgTex;
+              hasSceneBg = true;
+            } else if (bgW > 1 && bgH > 1) {
+              sceneSrc = bgTex;
+              hasSceneBg = true;
+            }
+            const gCount = typeof app.gui_count === 'function' ? Number(app.gui_count(state)) : 0;
+            const gWords = gCount > 0 ? Number(app.gui_words_ptr(state)) : 0;
+            const gGlass = typeof app.gui_has_glass === 'function' ? (Number(app.gui_has_glass(state)) !== 0) : false;
+            if (typeof app.gui_atlas_ptr === 'function') {
+              gui2.syncAtlas(
+                mem,
+                Number(app.gui_atlas_ptr(state)),
+                Number(app.gui_atlas_w(state)),
+                Number(app.gui_atlas_h(state)),
+                Number(app.gui_atlas_gen(state))
+              );
+            }
+            if (hasSceneBg && gGlass) {
+              gui2.runBlur(enc, sceneSrc, sceneSrc === sceneTex ? pW : bgW, sceneSrc === sceneTex ? pH : bgH);
+            }
+            const pass = enc.beginRenderPass({
+              colorAttachments: [{
+                view: swapTex.createView(),
+                loadOp: 'clear',
+                clearValue: { r: 0.051, g: 0.063, b: 0.086, a: 1.0 },
+                storeOp: 'store'
+              }]
+            });
+            if (hasSceneBg) gui2.blitScene(pass, sceneSrc);
+            if (gCount > 0) gui2.drawUi(pass, mem, gWords, gCount, logicalW, logicalH, dpr, hasSceneBg && gGlass, bgTex);
+            pass.end();
+            device.queue.submit([enc.finish()]);
+            if (validate) {
+              Promise.all([device.popErrorScope(), device.popErrorScope()]).then(function (errs) {
+                if (errs[0] || errs[1]) triggerLost(String(errs[0] || errs[1]));
+              }).catch(function (e) { triggerLost(String(e)); });
+            }
+          } catch (e) {
+            triggerLost(e && e.message ? e.message : String(e));
+          }
+        }
+      };
+    } catch (err) {
+      console.warn('Gui WebGPU unavailable, trying WebGL2:', err);
+      cleanup();
+      return null;
+    }
+  }
+
+  // --- WebGL 2 Host (Optional 3D Scene -> Offscreen -> Dual-Kawase -> GUI2) ---
+  function initWebGL2Host(cvs, onLost) {
+    const gl = cvs.getContext('webgl2', { antialias: false, alpha: false, depth: false, preserveDrawingBuffer: false });
+    if (!gl) return null;
+    const gui2 = createWebGL2Gui2(gl);
+    if (!gui2) return null;
+    const scene3d = (typeof createScene3DWebGL2 === 'function') ? createScene3DWebGL2(gl) : null;
+    const sceneTex = gl.createTexture();
+    const sceneFbo = gl.createFramebuffer();
+    const bgTex = gl.createTexture();
+    let rtW = 0, rtH = 0, bgW = 1, bgH = 1;
+    gl.activeTexture(gl.TEXTURE8);
+    gl.bindTexture(gl.TEXTURE_2D, bgTex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([13, 16, 22, 255]));
+    function ensureScene(pW, pH) {
+      if (pW === rtW && pH === rtH) return;
+      rtW = Math.max(1, pW); rtH = Math.max(1, pH);
+      gl.activeTexture(gl.TEXTURE7);
+      gl.bindTexture(gl.TEXTURE_2D, sceneTex);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, rtW, rtH, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, sceneFbo);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, sceneTex, 0);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      if (scene3d && scene3d.resize) scene3d.resize(rtW, rtH);
+    }
+    cvs.addEventListener('webglcontextlost', function (e) { e.preventDefault(); if (onLost) onLost('webglcontextlost'); });
+    return {
+      backendCode: 3,
+      destroy: function () {},
+      render: function (app, state, pixelsPtr, logicalW, logicalH, dirtyMask, physW, physH, dpr) {
+        ensureScene(physW, physH);
+        const mem = app.memory.buffer;
+        let hasSceneBg = false;
+        let sceneSrc = sceneTex;
+        let sceneW = rtW, sceneH = rtH;
+        const hasMesh = scene3d && typeof app.mesh_uniforms_ptr === 'function';
+        if (hasMesh && scene3d.isActive(app, state, mem)) {
+          scene3d.renderTo(sceneFbo, app, state, mem, dirtyMask, rtW, rtH);
+          hasSceneBg = true;
+        } else if (pixelsPtr > 0 && logicalW > 0 && logicalH > 0 && ((dirtyMask & 1) !== 0 || bgW !== logicalW || bgH !== logicalH)) {
+          gl.activeTexture(gl.TEXTURE8);
+          gl.bindTexture(gl.TEXTURE_2D, bgTex);
+          gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 1);
+          if (logicalW !== bgW || logicalH !== bgH) {
+            bgW = logicalW; bgH = logicalH;
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, bgW, bgH, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(mem, pixelsPtr, bgW * bgH * 4));
+          } else {
+            gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, bgW, bgH, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(mem, pixelsPtr, bgW * bgH * 4));
+          }
+          gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
+          sceneSrc = bgTex; sceneW = bgW; sceneH = bgH;
+          hasSceneBg = true;
+        } else if (bgW > 1 && bgH > 1) {
+          sceneSrc = bgTex; sceneW = bgW; sceneH = bgH;
+          hasSceneBg = true;
+        }
+        const gCount = typeof app.gui_count === 'function' ? Number(app.gui_count(state)) : 0;
+        const gWords = gCount > 0 ? Number(app.gui_words_ptr(state)) : 0;
+        const gGlass = typeof app.gui_has_glass === 'function' ? (Number(app.gui_has_glass(state)) !== 0) : false;
+        if (typeof app.gui_atlas_ptr === 'function') {
+          gui2.syncAtlas(
+            mem,
+            Number(app.gui_atlas_ptr(state)),
+            Number(app.gui_atlas_w(state)),
+            Number(app.gui_atlas_h(state)),
+            Number(app.gui_atlas_gen(state))
+          );
+        }
+        if (hasSceneBg && gGlass) gui2.runBlur(sceneSrc, sceneW, sceneH);
+        if (hasSceneBg) {
+          gui2.blitScene(sceneSrc, rtW, rtH);
+        } else {
+          gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+          gl.viewport(0, 0, rtW, rtH);
+          gl.clearColor(0.051, 0.063, 0.086, 1.0);
+          gl.clear(gl.COLOR_BUFFER_BIT);
+        }
+        if (gCount > 0) gui2.drawUi(mem, gWords, gCount, logicalW, logicalH, rtW, rtH, dpr, hasSceneBg && gGlass, bgTex);
+      }
+    };
+  }
+
+  // --- IndexedDB Blob Store (opaque bytes only, keyed by string) ---
+  let idbPromise = null;
+  function openStore() {
+    if (idbPromise) return idbPromise;
+    idbPromise = new Promise(function (resolve) {
+      try {
+        const req = indexedDB.open('cathedral-gui-blobs-v1', 1);
+        req.onupgradeneeded = function () { req.result.createObjectStore('blobs'); };
+        req.onsuccess = function () { resolve(req.result); };
+        req.onerror = function () { resolve(null); };
+      } catch (_) { resolve(null); }
+    });
+    return idbPromise;
+  }
+  async function idbPut(key, bytes) {
+    const db = await openStore();
+    if (!db) return false;
+    return new Promise(function (resolve) {
+      try {
+        const tx = db.transaction('blobs', 'readwrite');
+        tx.objectStore('blobs').put(bytes, key);
+        tx.oncomplete = function () { resolve(true); };
+        tx.onerror = function () { resolve(false); };
+      } catch (_) { resolve(false); }
+    });
+  }
+  async function idbGet(key) {
+    const db = await openStore();
+    if (!db) return null;
+    return new Promise(function (resolve) {
+      try {
+        const tx = db.transaction('blobs', 'readonly');
+        const req = tx.objectStore('blobs').get(key);
+        req.onsuccess = function () { resolve(req.result || null); };
+        req.onerror = function () { resolve(null); };
+      } catch (_) { resolve(null); }
+    });
+  }
+  async function idbDel(key) {
+    const db = await openStore();
+    if (!db) return;
+    try { const tx = db.transaction('blobs', 'readwrite'); tx.objectStore('blobs').delete(key); } catch (_) {}
+  }
+
+  // --- Main Boot ---
+  async function start() {
+    const raw = document.getElementById('module').textContent;
+    const wasmBytes = decodeBase64(raw);
+    const inst = await WebAssembly.instantiate(wasmBytes, {});
+    const app = inst.instance.exports;
+
+    const maxW = typeof app.max_width === 'function' ? Number(app.max_width()) : 2560;
+    const maxH = typeof app.max_height === 'function' ? Number(app.max_height()) : 1440;
+    const sessionSize = Number(app.session_bytes());
+    const pixelBytes = maxW * maxH * 4;
+    const alignedState = (app.memory.buffer.byteLength + 15) & ~15;
+    const pixelsPtr = (alignedState + sessionSize + 15) & ~15;
+    const needed = pixelsPtr + pixelBytes + 65536;
+    if (needed > app.memory.buffer.byteLength) {
+      const pages = Math.ceil((needed - app.memory.buffer.byteLength) / 65536);
+      app.memory.grow(pages);
+    }
+    const state = alignedState;
+    app.boot(state);
+
+    // GPU initialization: WebGPU -> WebGL 2 -> CPU 2D canvas.
+    const qs = new URLSearchParams(location.search);
+    const gpuPref = (qs.get('gpu') || '').toLowerCase();
+    let gpu = null;
+    let ctx2d = null;
+    let img2d = null;
+    let curLogicalW = Number(app.width());
+    let curLogicalH = Number(app.height());
+    let curDpr = Math.min(2, window.devicePixelRatio || 1);
+
+    function syncSize() {
+      curDpr = Math.min(2, window.devicePixelRatio || 1);
+      const cw = Math.max(640, Math.min(maxW, Math.floor(window.innerWidth)));
+      const ch = Math.max(480, Math.min(maxH, Math.floor(window.innerHeight)));
+      curLogicalW = cw;
+      curLogicalH = ch;
+      canvas.width = Math.max(1, Math.floor(cw * curDpr));
+      canvas.height = Math.max(1, Math.floor(ch * curDpr));
+      if (typeof app.resize === 'function') app.resize(state, cw, ch);
+      if (typeof app.set_dpr === 'function') app.set_dpr(state, curDpr);
+    }
+    syncSize();
+    window.addEventListener('resize', syncSize);
+
+    function fallbackToWebGL2OrCpu() {
+      if (gpu) { try { gpu.destroy(); } catch (_) {} gpu = null; }
+      const fresh = canvas.cloneNode(false);
+      canvas.parentNode.replaceChild(fresh, canvas);
+      return startRendererOn(fresh, true);
+    }
+
+    let activeCanvas = canvas;
+    async function startRendererOn(targetCanvas, skipWebGPU) {
+      activeCanvas = targetCanvas;
+      activeCanvas.width = Math.max(1, Math.floor(curLogicalW * curDpr));
+      activeCanvas.height = Math.max(1, Math.floor(curLogicalH * curDpr));
+      if (!skipWebGPU && gpuPref !== 'webgl2' && gpuPref !== 'cpu') {
+        gpu = await initWebGPUHost(activeCanvas, function () { fallbackToWebGL2OrCpu(); });
+      }
+      if (!gpu && gpuPref !== 'cpu') {
+        gpu = initWebGL2Host(activeCanvas, function () { fallbackToWebGL2OrCpu(); });
+      }
+      if (!gpu) {
+        ctx2d = activeCanvas.getContext('2d');
+        activeCanvas.width = curLogicalW;
+        activeCanvas.height = curLogicalH;
+      }
+      if (typeof app.gpu_set_active === 'function') {
+        app.gpu_set_active(state, gpu ? gpu.backendCode : 0);
+      }
+      bindInput(activeCanvas);
+    }
+
+    // --- Raw Input Syscall Bridge ---
+    function canvasPos(e) {
+      const r = activeCanvas.getBoundingClientRect();
+      return { x: (e.clientX - r.left) * (curLogicalW / Math.max(1, r.width)), y: (e.clientY - r.top) * (curLogicalH / Math.max(1, r.height)) };
+    }
+    function bindInput(el) {
+      el.addEventListener('contextmenu', function (e) { e.preventDefault(); });
+      el.addEventListener('pointerdown', function (e) {
+        unlockAudio();
+        try { el.setPointerCapture(e.pointerId); } catch (_) {}
+        const p = canvasPos(e);
+        if (typeof app.button === 'function') app.button(state, e.button, 1, p.x, p.y);
+      });
+      el.addEventListener('pointerup', function (e) {
+        const p = canvasPos(e);
+        if (typeof app.button === 'function') app.button(state, e.button, 0, p.x, p.y);
+      });
+      el.addEventListener('pointermove', function (e) {
+        const p = canvasPos(e);
+        if (typeof app.motion === 'function') app.motion(state, p.x, p.y);
+      });
+      el.addEventListener('pointercancel', function () {
+        if (typeof app.cancel === 'function') app.cancel(state);
+      });
+      el.addEventListener('wheel', function (e) {
+        e.preventDefault();
+        if (typeof app.scroll === 'function') app.scroll(state, e.deltaY, e.deltaMode ? 1 : 0);
+      }, { passive: false });
+    }
+    window.addEventListener('keydown', function (e) {
+      unlockAudio();
+      const kc = e.keyCode || e.which || 0;
+      if (kc === 32 || (kc >= 37 && kc <= 40) || kc === 9 || kc === 116 || kc === 120) e.preventDefault();
+      if (typeof app.key === 'function') app.key(state, kc, e.repeat ? 1 : 0);
+    });
+    window.addEventListener('keyup', function (e) {
+      const kc = e.keyCode || e.which || 0;
+      if (typeof app.key_up === 'function') app.key_up(state, kc);
+    });
+
+    // --- Drag & Drop File Syscall Bridge ---
+    window.addEventListener('dragover', function (e) {
+      e.preventDefault();
+      if (typeof app.set_drop_hover === 'function') app.set_drop_hover(state, 1);
+    });
+    window.addEventListener('dragleave', function (e) {
+      if (e.relatedTarget === null && typeof app.set_drop_hover === 'function') app.set_drop_hover(state, 0);
+    });
+    window.addEventListener('drop', function (e) {
+      e.preventDefault();
+      if (typeof app.set_drop_hover === 'function') app.set_drop_hover(state, 0);
+      const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+      if (f) handleDroppedFile(f, 'auto');
+    });
+
+    let pendingPickerMode = 'rom';
+    fileInput.addEventListener('change', function () {
+      const f = fileInput.files && fileInput.files[0];
+      fileInput.value = '';
+      if (f) handleDroppedFile(f, pendingPickerMode);
+    });
+
+    async function handleDroppedFile(file, mode) {
+      const buf = new Uint8Array(await file.arrayBuffer());
+      const name = (file.name || '').toLowerCase();
+      const isBios = mode === 'bios' || (mode === 'auto' && (name.endsWith('.bin') || name.endsWith('.bios')) && buf.length === 16384);
+      const isSav = mode === 'sav' || (mode === 'auto' && (name.endsWith('.sav') || name.endsWith('.srm') || name.endsWith('.eep') || name.endsWith('.fla')));
+      if (isBios && typeof app.bios_buf_ptr === 'function' && typeof app.load_bios === 'function') {
+        new Uint8Array(app.memory.buffer, Number(app.bios_buf_ptr(state)), 16384).set(buf.subarray(0, 16384));
+        const ok = Number(app.load_bios(state, buf.length));
+        if (ok) await idbPut('bios:gba', buf.slice(0, 16384));
+        if (typeof app.host_notify === 'function') app.host_notify(state, 2, ok);
+        return;
+      }
+      if (isSav && typeof app.save_ram_ptr === 'function' && typeof app.load_save_ram === 'function') {
+        const cap = Number(app.save_ram_len(state)) || 131072;
+        const n = Math.min(buf.length, cap);
+        new Uint8Array(app.memory.buffer, Number(app.save_ram_ptr(state)), n).set(buf.subarray(0, n));
+        const ok = Number(app.load_save_ram(state, n));
+        if (ok && typeof app.rom_id_hash === 'function') await idbPut('sram:' + Number(app.rom_id_hash(state)), buf.slice(0, n));
+        if (typeof app.host_notify === 'function') app.host_notify(state, 3, ok);
+        return;
+      }
+      if (typeof app.rom_buf_ptr === 'function' && typeof app.load_rom === 'function') {
+        const cap = Number(app.rom_buf_cap(state));
+        if (buf.length > 0 && buf.length <= cap) {
+          new Uint8Array(app.memory.buffer, Number(app.rom_buf_ptr(state)), buf.length).set(buf);
+          const ok = Number(app.load_rom(state, buf.length));
+          if (typeof app.host_notify === 'function') app.host_notify(state, 1, ok);
+          if (ok) restoreSramFromIdb();
+        }
+      }
+    }
+
+    async function restoreBiosFromIdb() {
+      if (typeof app.bios_buf_ptr !== 'function' || typeof app.load_bios !== 'function') return;
+      const b = await idbGet('bios:gba');
+      if (b && b.length === 16384) {
+        new Uint8Array(app.memory.buffer, Number(app.bios_buf_ptr(state)), 16384).set(b);
+        const ok = Number(app.load_bios(state, 16384));
+        if (typeof app.host_notify === 'function') app.host_notify(state, 12, ok);
+      }
+    }
+    async function restoreSramFromIdb() {
+      if (typeof app.rom_id_hash !== 'function' || typeof app.save_ram_ptr !== 'function') return;
+      const h = Number(app.rom_id_hash(state));
+      const b = await idbGet('sram:' + h);
+      if (b && b.length > 0) {
+        const cap = Number(app.save_ram_len(state)) || b.length;
+        const n = Math.min(b.length, cap);
+        new Uint8Array(app.memory.buffer, Number(app.save_ram_ptr(state)), n).set(b.subarray(0, n));
+        app.load_save_ram(state, n);
+      }
+    }
+
+    // --- Web Audio Syscall Pump ---
+    let audioCtx = null, audioNode = null;
+    const audioRing = new Float32Array(16384);
+    let aRd = 0, aWr = 0;
+    function unlockAudio() {
+      if (typeof app.audio_drain !== 'function') return;
+      if (!audioCtx) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return;
+        audioCtx = new AC({ sampleRate: Number(app.audio_sample_rate(state)) || 32768 });
+        audioNode = audioCtx.createScriptProcessor(1024, 0, 2);
+        audioNode.onaudioprocess = function (ev) {
+          const outL = ev.outputBuffer.getChannelData(0);
+          const outR = ev.outputBuffer.getChannelData(1);
+          const vol = (typeof app.get_volume === 'function' ? Number(app.get_volume(state)) : 200) / 255.0;
+          for (let i = 0; i < outL.length; i++) {
+            if (aRd !== aWr) {
+              outL[i] = audioRing[aRd] * vol;
+              outR[i] = audioRing[aRd + 1] * vol;
+              aRd = (aRd + 2) & 16383;
+            } else {
+              outL[i] = 0; outR[i] = 0;
+            }
+          }
+        };
+        audioNode.connect(audioCtx.destination);
+      }
+      if (audioCtx.state === 'suspended') audioCtx.resume().catch(function () {});
+    }
+    function pumpAudio() {
+      if (typeof app.audio_drain !== 'function') return;
+      const frames = Number(app.audio_drain(state));
+      if (frames <= 0 || !audioCtx) return;
+      const src = new Int16Array(app.memory.buffer, Number(app.audio_buf_ptr(state)), frames * 2);
+      for (let i = 0; i < frames * 2; i += 2) {
+        const nextWr = (aWr + 2) & 16383;
+        if (nextWr === aRd) break;
+        audioRing[aWr] = src[i] / 32768.0;
+        audioRing[aWr + 1] = src[i + 1] / 32768.0;
+        aWr = nextWr;
+      }
+    }
+
+    // --- BroadcastChannel Raw Link Cable Bridge ---
+    let linkChan = null, linkId = Math.floor(Math.random() * 0x7fffffff);
+    const linkPeers = {};
+    let lastLinkBeacon = 0;
+    function toggleLink(enable) {
+      if (!enable) {
+        if (linkChan) { linkChan.close(); linkChan = null; }
+        for (const k in linkPeers) delete linkPeers[k];
+        if (typeof app.link_set_peer === 'function') app.link_set_peer(state, 0, 0);
+        if (typeof app.host_notify === 'function') app.host_notify(state, 8, 0);
+        return;
+      }
+      if (typeof BroadcastChannel !== 'function') return;
+      if (linkChan) return;
+      linkChan = new BroadcastChannel('nostalgia-gba-link-v1');
+      linkChan.onmessage = function (ev) {
+        const m = ev.data;
+        if (!m || m.from === linkId) return;
+        linkPeers[m.from] = performance.now();
+        if (m.kind === 'tx' && typeof app.link_complete === 'function') {
+          app.link_complete(state, myLinkSlot(), m.d0, m.d1, 0xffff, 0xffff);
+        }
+      };
+      linkChan.postMessage({ kind: 'hello', from: linkId });
+      if (typeof app.host_notify === 'function') app.host_notify(state, 8, 1);
+    }
+    function myLinkSlot() {
+      const ids = Object.keys(linkPeers).map(Number);
+      ids.push(linkId);
+      ids.sort(function (a, b) { return a - b; });
+      return Math.min(3, ids.indexOf(linkId));
+    }
+    function pumpLink(now) {
+      if (!linkChan) return;
+      if (now - lastLinkBeacon > 800) {
+        lastLinkBeacon = now;
+        linkChan.postMessage({ kind: 'hello', from: linkId });
+        for (const k in linkPeers) { if (now - linkPeers[k] > 3000) delete linkPeers[k]; }
+        const count = Object.keys(linkPeers).length + 1;
+        if (typeof app.link_set_peer === 'function') app.link_set_peer(state, myLinkSlot(), count > 1 ? 1 : 0);
+        if (typeof app.host_notify === 'function') app.host_notify(state, 13, count);
+      }
+      if (typeof app.link_poll_tx === 'function') {
+        const tx = Number(app.link_poll_tx(state));
+        if (tx > 0) linkChan.postMessage({ kind: 'tx', from: linkId, d0: tx & 0xffff, d1: (tx >> 16) & 0xffff });
+      }
+    }
+
+    // --- Gamepad + Rumble Bridge ---
+    let lastRumble = 0;
+    function pollGamepad() {
+      if (typeof navigator.getGamepads !== 'function') return;
+      const pads = navigator.getGamepads();
+      let pad = null;
+      for (let i = 0; i < pads.length; i++) { if (pads[i] && pads[i].connected) { pad = pads[i]; break; } }
+      if (typeof app.set_gamepad_connected === 'function') app.set_gamepad_connected(state, pad ? 1 : 0);
+      if (!pad) {
+        if (typeof app.set_gamepad_mask === 'function') app.set_gamepad_mask(state, 0);
+        return;
+      }
+      const b = pad.buttons;
+      const ax = pad.axes || [];
+      let m = 0;
+      if (b[0] && b[0].pressed) m |= 1;    // A
+      if (b[1] && b[1].pressed) m |= 2;    // B
+      if (b[8] && b[8].pressed) m |= 4;    // Select
+      if (b[9] && b[9].pressed) m |= 8;    // Start
+      if ((b[15] && b[15].pressed) || ax[0] > 0.4) m |= 16;  // Right
+      if ((b[14] && b[14].pressed) || ax[0] < -0.4) m |= 32; // Left
+      if ((b[12] && b[12].pressed) || ax[1] < -0.4) m |= 64; // Up
+      if ((b[13] && b[13].pressed) || ax[1] > 0.4) m |= 128; // Down
+      if (b[5] && b[5].pressed) m |= 256;  // R
+      if (b[4] && b[4].pressed) m |= 512;  // L
+      if (typeof app.set_gamepad_mask === 'function') app.set_gamepad_mask(state, m);
+      if (typeof app.get_rumble_active === 'function' && pad.vibrationActuator && pad.vibrationActuator.playEffect) {
+        const rum = Number(app.get_rumble_active(state));
+        if (rum && !lastRumble) {
+          pad.vibrationActuator.playEffect('dual-rumble', { duration: 120, strongMagnitude: 0.65, weakMagnitude: 0.45 }).catch(function () {});
+        }
+        lastRumble = rum;
+      }
+    }
+
+    // --- Opaque Rewind Ring + Wasm Syscall Dispatcher ---
+    const rewindRing = [];
+    const REWIND_MAX = 90;
+    function triggerDownload(bytes, filename) {
+      const url = URL.createObjectURL(new Blob([bytes], { type: 'application/octet-stream' }));
+      const a = document.createElement('a');
+      a.href = url; a.download = filename;
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+    }
+    function pollHostActions() {
+      // Export file download (3MF / Gerber ZIP).
+      if (typeof app.export_len === 'function') {
+        const elen = Number(app.export_len(state));
+        if (elen > 0) {
+          const data = new Uint8Array(app.memory.buffer, Number(app.export_ptr(state)), elen).slice();
+          const nlen = Number(app.export_name_len(state));
+          const nbytes = new Uint8Array(app.memory.buffer, Number(app.export_name_ptr(state)), nlen);
+          let fname = 'export.bin';
+          try { fname = new TextDecoder().decode(nbytes); } catch (_) {}
+          app.export_clear(state);
+          triggerDownload(data, fname);
+        }
+      }
+      if (typeof app.host_poll_action !== 'function') return;
+      for (let guard = 0; guard < 8; guard++) {
+        const act = Number(app.host_poll_action(state));
+        if (act === 0) break;
+        if (act === 1) { pendingPickerMode = 'rom'; fileInput.accept = '.gba,.gb,.gbc,.zip'; fileInput.click(); }
+        else if (act === 2) { pendingPickerMode = 'bios'; fileInput.accept = '.bin,.bios'; fileInput.click(); }
+        else if (act === 3) { pendingPickerMode = 'sav'; fileInput.accept = '.sav,.srm,.eep,.fla'; fileInput.click(); }
+        else if (act === 4 && typeof app.save_ram_ptr === 'function') {
+          const n = Number(app.save_ram_len(state));
+          if (n > 0) triggerDownload(new Uint8Array(app.memory.buffer, Number(app.save_ram_ptr(state)), n).slice(), 'ags101.sav');
+        }
+        else if (act === 5 && typeof app.save_state === 'function') {
+          const n = Number(app.save_state(state));
+          if (n > 0) {
+            const snap = new Uint8Array(app.memory.buffer, Number(app.state_buf_ptr(state)), n).slice();
+            const key = 'qs:' + (typeof app.rom_id_hash === 'function' ? Number(app.rom_id_hash(state)) : 0);
+            idbPut(key, snap).then(function (ok) {
+              if (typeof app.host_notify === 'function') app.host_notify(state, 5, ok ? 1 : 0);
+            });
+          }
+        }
+        else if (act === 6 && typeof app.load_state === 'function') {
+          const key = 'qs:' + (typeof app.rom_id_hash === 'function' ? Number(app.rom_id_hash(state)) : 0);
+          idbGet(key).then(function (snap) {
+            let ok = 0;
+            if (snap && snap.length > 0 && snap.length <= Number(app.state_buf_cap(state))) {
+              new Uint8Array(app.memory.buffer, Number(app.state_buf_ptr(state)), snap.length).set(snap);
+              ok = Number(app.load_state(state, snap.length));
+            }
+            if (typeof app.host_notify === 'function') app.host_notify(state, 6, ok);
+          });
+        }
+        else if (act === 7) { idbDel('bios:gba'); }
+        else if (act === 8) { toggleLink(true); }
+        else if (act === 14) { toggleLink(false); }
+        else if (act === 9 && typeof app.save_state === 'function') {
+          const n = Number(app.save_state(state));
+          if (n > 0) {
+            rewindRing.push(new Uint8Array(app.memory.buffer, Number(app.state_buf_ptr(state)), n).slice());
+            if (rewindRing.length > REWIND_MAX) rewindRing.shift();
+          }
+        }
+        else if (act === 10 && typeof app.load_state === 'function') {
+          const snap = rewindRing.pop();
+          if (snap && snap.length > 0) {
+            new Uint8Array(app.memory.buffer, Number(app.state_buf_ptr(state)), snap.length).set(snap);
+            app.load_state(state, snap.length);
+            if (typeof app.host_notify === 'function') app.host_notify(state, 10, rewindRing.length);
+          } else if (typeof app.host_notify === 'function') {
+            app.host_notify(state, 10, 0);
+          }
+        }
+        else if (act === 11 && typeof app.save_ram_ptr === 'function') {
+          const n = Number(app.save_ram_len(state));
+          if (n > 0) {
+            const key = 'sram:' + (typeof app.rom_id_hash === 'function' ? Number(app.rom_id_hash(state)) : 0);
+            idbPut(key, new Uint8Array(app.memory.buffer, Number(app.save_ram_ptr(state)), n).slice());
+          }
+        }
+      }
+    }
+
+    await startRendererOn(canvas, false);
+    window.__gui2 = {
+      backend: function () { return gpu ? (gpu.backendCode === 3 ? 'webgl2' : 'webgpu') : 'cpu'; },
+      logicalSize: function () { return { w: curLogicalW, h: curLogicalH, dpr: curDpr }; },
+      guiCount: function () { return typeof app.gui_count === 'function' ? Number(app.gui_count(state)) : 0; },
+      hasGlass: function () { return typeof app.gui_has_glass === 'function' ? (Number(app.gui_has_glass(state)) !== 0) : false; }
+    };
+    restoreBiosFromIdb();
+    restoreSramFromIdb();
+
+    const reducedMotionMq = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
+    let lastTs = performance.now();
+    function frame(now) {
+      const dtMs = Math.min(50, Math.max(0.5, now - lastTs));
+      lastTs = now;
+      pollGamepad();
+      if (typeof app.tick_dt === 'function') {
+        app.tick_dt(state, dtMs, (reducedMotionMq && reducedMotionMq.matches) ? 1 : 0);
+      } else if (typeof app.tick === 'function') {
+        app.tick(state);
+      }
+      pumpAudio();
+      pumpLink(now);
+      pollHostActions();
+      const dirtyMask = typeof app.paint === 'function' ? Number(app.paint(state, pixelsPtr)) : 0;
+      if (gpu) {
+        gpu.render(app, state, pixelsPtr, curLogicalW, curLogicalH, dirtyMask, activeCanvas.width, activeCanvas.height, curDpr);
+      } else if (ctx2d && dirtyMask !== 0) {
+        if (!img2d || img2d.width !== curLogicalW || img2d.height !== curLogicalH) {
+          activeCanvas.width = curLogicalW;
+          activeCanvas.height = curLogicalH;
+          img2d = ctx2d.createImageData(curLogicalW, curLogicalH);
+        }
+        img2d.data.set(new Uint8Array(app.memory.buffer, pixelsPtr, curLogicalW * curLogicalH * 4));
+        ctx2d.putImageData(img2d, 0, 0);
+      }
+      requestAnimationFrame(frame);
+    }
+    requestAnimationFrame(frame);
+  }
+
+  start().catch(function (err) { console.error('CathedralOS Gui bootloader error:', err); });
+})();
+</script>

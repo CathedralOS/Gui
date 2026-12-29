@@ -1,0 +1,15 @@
+// Software backend & shared Scribe+Vector atlas baker for `gui_scene` Display Lists.
+// Renders the exact 24-word `GUI2` display list on CPU via Vector (Illumination) + Scribe
+// for headless golden verification and CPU fallback.
+use {omega}/build/dependency.omg;
+
+machine build(
+    builder: @mutable BuildPlan
+) {
+    builder.product = BuildProduct::Package { name: "gui_backend_software" };
+    _ = Build::dependency(builder, |dependency|::from_source(Source::Path { location: "../../core" }));
+    _ = Build::dependency(builder, |dependency|::from_source(Source::Path { location: "../../scene" }));
+    _ = Build::dependency(builder, |dependency|::from_source(Source::Path { location: "../../../Vector" }));
+    _ = Build::dependency(builder, |dependency|::from_source(Source::Path { location: "../../../Scribe" }));
+    _ = Build::dependency(builder, |dependency|::from_source(Source::Path { location: "../../../Scribe/illumination" }));
+}

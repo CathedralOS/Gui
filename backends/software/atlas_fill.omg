@@ -1,0 +1,649 @@
+// Shared Scribe TrueType glyph & Vector (Illumination) icon atlas baker (`reaches none`).
+// Bakes glyphs and crisp vector icons into `gui_scene/atlas` on cache miss, then emits
+// `PRIM_ATLAS_ALPHA` instances into `gui_scene/display_list` so Metal, WebGPU, WebGL2,
+// and Software CPU backends all display pixel-identical typography and vector icons.
+use {omega}/language/core/numeric/numeric_conversion.omg as cv;
+use {gui_core}/geometry.omg as geo;
+use {gui_scene}/atlas.omg as atl;
+use {gui_scene}/display_list.omg as dl;
+use {illumination}/draw.omg as idraw;
+use {illumination}/path.omg as ipath;
+use {illumination}/stroke.omg as istroke;
+use {scribe}/font.omg as sfont;
+use {scribe}/layout.omg as slayout;
+use {scribe}/outline.omg as soutline;
+use {scribe_illumination}/contours.omg as scontours;
+
+// Built-in crisp studio vector icon IDs.
+public const ICON_AUDIO_ON: u32 = 1u32;
+public const ICON_AUDIO_MUTE: u32 = 2u32;
+public const ICON_GAMEPAD: u32 = 3u32;
+public const ICON_SAVE: u32 = 4u32;
+public const ICON_LOAD: u32 = 5u32;
+public const ICON_REWIND: u32 = 6u32;
+public const ICON_LINK: u32 = 7u32;
+public const ICON_SLIDERS: u32 = 8u32;
+public const ICON_SUN: u32 = 9u32;
+public const ICON_GYRO: u32 = 10u32;
+public const ICON_CHIP: u32 = 11u32;
+public const ICON_POWER: u32 = 12u32;
+public const ICON_PLAY: u32 = 13u32;
+public const ICON_PAUSE: u32 = 14u32;
+public const ICON_CLOSE: u32 = 15u32;
+public const ICON_CHEVRON_DOWN: u32 = 16u32;
+public const ICON_CHEVRON_RIGHT: u32 = 17u32;
+public const ICON_FOLDER: u32 = 18u32;
+public const ICON_LAYERS: u32 = 19u32;
+
+public data AtlasScratch {
+    glyphs: [|slayout|::Glyph; 128];
+    points: [|soutline|::Point; 256];
+    edges: [|ipath|::Edge; 512];
+    stroke_edges: [|ipath|::Edge; 512];
+    work: [i32; 1024];
+}
+
+data EdgeBounds [copy] {
+    valid: bool8;
+    min_x: i32;
+    min_y: i32;
+    max_x: i32;
+    max_y: i32;
+}
+
+machine scan_edge_bounds(
+    edges: @[|ipath|::Edge],
+    i: u64,
+    acc: EdgeBounds
+) -> EdgeBounds
+    terminates by edges.length -| i
+{
+    let active: bool8 = i < edges.length;
+    let next: EdgeBounds = match active {
+        false -> acc,
+        true -> {
+            let e: |ipath|::Edge = edges[i];
+            let x0: i32 = |geo|::min_i32(e.x0, e.x1);
+            let x1: i32 = |geo|::max_i32(e.x0, e.x1);
+            let y0: i32 = |geo|::min_i32(e.y0, e.y1);
+            let y1: i32 = |geo|::max_i32(e.y0, e.y1);
+            match acc.valid {
+                false -> EdgeBounds { valid: true, min_x: x0, min_y: y0, max_x: x1, max_y: y1 },
+                true ->
+                    EdgeBounds {
+                        valid: true,
+                        min_x: |geo|::min_i32(acc.min_x, x0),
+                        min_y: |geo|::min_i32(acc.min_y, y0),
+                        max_x: |geo|::max_i32(acc.max_x, x1),
+                        max_y: |geo|::max_i32(acc.max_y, y1)
+                    }
+            }
+        }
+    };
+    transition active {
+        true -> scan_edge_bounds(edges, i + 1u64, next),
+        false -> acc
+    }
+}
+
+machine floor_div64(
+    v: i32
+) -> i32 {
+    transition v >= 0 {
+        true -> v / 64,
+        false -> 0 -| ((63 -| v) / 64)
+    }
+}
+
+machine ceil_div64(
+    v: i32
+) -> i32 {
+    transition v >= 0 {
+        true -> (v +| 63) / 64,
+        false -> 0 -| ((0 -| v) / 64)
+    }
+}
+
+machine clear_row(
+    buf: @mutable [u8],
+    base: u64,
+    bytes: u64,
+    k: u64
+)
+    terminates?
+{
+    let ok: bool8 = k < bytes && base +| k < buf.length;
+    match ok {
+        true -> {
+            buf[base +| k] = 0u8;
+        },
+        false -> {}
+    };
+    transition ok {
+        true -> clear_row(buf, base, bytes, k + 1u64),
+        false -> {}
+    }
+}
+
+machine clear_atlas_slot(
+    pixels: @mutable [u8],
+    atlas_w: u32,
+    sx: u32,
+    sy: u32,
+    sw: u32,
+    sh: u32,
+    row: u32
+)
+    terminates?
+{
+    let active: bool8 = row < sh;
+    match active {
+        true -> clear_row(pixels, ((sy +| row) as u64) *| (atlas_w as u64) *| 4u64 +| (sx as u64) *| 4u64, (sw as u64) *| 4u64, 0u64),
+        false -> {}
+    };
+    transition active {
+        true -> clear_atlas_slot(pixels, atlas_w, sx, sy, sw, sh, row +| 1u32),
+        false -> {}
+    }
+}
+
+// Ensures `(glyph_id, px)` is baked into `atlas` as white premultiplied RGBA8 coverage.
+public machine ensure_glyph(
+    atlas: @mutable |atl|::Atlas,
+    atlas_pixels: @mutable [u8],
+    font_bytes: @[u8],
+    face: @|sfont|::Face,
+    glyph_id: u64,
+    px: u64,
+    scratch: @mutable AtlasScratch
+) -> u32
+    terminates?
+{
+    let key: u64 = |atl|::key_glyph(glyph_id, px);
+    let hit: u32 = |atl|::lookup(@$atlas, key);
+    let out: u32 = match hit != |atl|::ATLAS_EMPTY {
+        true -> hit,
+        false -> {
+            let pcount: u64 = |soutline|::load(font_bytes, face, glyph_id, @mutable scratch.points[..]);
+            let adv_units: i64 = |sfont|::advance(font_bytes, face, glyph_id) as i64;
+            let adv_26_6: i32 = |cv|::narrow_i64_to_i32_saturating(|slayout|::scale(adv_units, px, face.upem));
+            let pos0: |scontours|::Placement = |scontours|::Placement { x: 0, baseline: 0, pixels: px, upem: face.upem };
+            let ecount: u64 = match pcount > 0u64 && pcount <= scratch.points.length {
+                true -> |scontours|::edges(@scratch.points[..pcount], pos0, @mutable scratch.edges[..]),
+                false -> 0u64
+            };
+            match ecount == 0u64 || ecount > scratch.edges.length {
+                true -> |atl|::ATLAS_EMPTY,
+                false -> {
+                    let b: EdgeBounds = scan_edge_bounds(@scratch.edges[..ecount], 0u64, EdgeBounds { .. });
+                    let x0: i32 = |geo|::sub_i32(floor_div64(b.min_x), 1);
+                    let y0: i32 = |geo|::sub_i32(floor_div64(b.min_y), 1);
+                    let x1: i32 = |geo|::add_i32(ceil_div64(b.max_x), 1);
+                    let y1: i32 = |geo|::add_i32(ceil_div64(b.max_y), 1);
+                    let bw: i32 = |geo|::max_i32(1, |geo|::sub_i32(x1, x0));
+                    let bh: i32 = |geo|::max_i32(1, |geo|::sub_i32(y1, y0));
+                    let idx: u32 = |atl|::allocate(atlas, key, |cv|::narrow_i32_to_u32_saturating(bw), |cv|::narrow_i32_to_u32_saturating(bh), x0, y0, adv_26_6);
+                    match idx != |atl|::ATLAS_EMPTY && (idx as u64) < |atl|::ATLAS_MAX_ENTRIES {
+                        false -> |atl|::ATLAS_EMPTY,
+                        true -> {
+                            let e: |atl|::AtlasEntry = atlas.entries[idx as u64];
+                            clear_atlas_slot(atlas_pixels, atlas.width, e.x as u32, e.y as u32, e.w as u32, e.h as u32, 0u32);
+                            let place: |scontours|::Placement = |scontours|::Placement {
+                                x: |geo|::sub_i32(e.x as i32, x0) *| 64,
+                                baseline: |geo|::sub_i32(e.y as i32, y0) *| 64,
+                                pixels: px,
+                                upem: face.upem
+                            };
+                            let ec2: u64 = |scontours|::edges(@scratch.points[..pcount], place, @mutable scratch.edges[..]);
+                            match ec2 > 0u64 && ec2 <= scratch.edges.length {
+                                true -> {
+                                    let surf: |idraw|::Surface = |idraw|::surface(atlas.width as u64, atlas.height as u64, (atlas.width as u64) *| 4u64);
+                                    let clipped: |idraw|::Surface = |idraw|::clip(surf, e.x as i32, e.y as i32, e.w as i32, e.h as i32);
+                                    _ = |idraw|::fill(atlas_pixels, clipped, @scratch.edges[..ec2], false, 0xFFFF_FFFFu32, @mutable scratch.work[..]);
+                                },
+                                false -> {}
+                            };
+                            idx
+                        }
+                    }
+                }
+            }
+        }
+    };
+    out
+}
+
+public machine measure_text_px(
+    font_bytes: @[u8],
+    face: @|sfont|::Face,
+    text: @[u8],
+    px: u64,
+    scratch: @mutable AtlasScratch
+) -> f32
+    terminates?
+{
+    let run: |slayout|::Line = |slayout|::line(font_bytes, face, text, px, @mutable scratch.glyphs[..]);
+    let w: f32 = match run.ok {
+        true -> |geo|::i32_to_f32(|cv|::narrow_i64_to_i32_saturating(run.width)) / 64.0f32,
+        false -> 0.0f32
+    };
+    w
+}
+
+public machine font_ascent_px(
+    face: @|sfont|::Face,
+    px: u64
+) -> f32 {
+    |geo|::i32_to_f32(|cv|::narrow_i64_to_i32_saturating(|slayout|::scale(face.ascent, px, face.upem))) / 64.0f32
+}
+
+public machine font_descent_px(
+    face: @|sfont|::Face,
+    px: u64
+) -> f32 {
+    |geo|::i32_to_f32(|cv|::narrow_i64_to_i32_saturating(|slayout|::scale(face.descent, px, face.upem))) / 64.0f32
+}
+
+machine emit_glyph_run(
+    list: @mutable |dl|::DisplayList,
+    words: @mutable [u32],
+    atlas: @mutable |atl|::Atlas,
+    atlas_pixels: @mutable [u8],
+    font_bytes: @[u8],
+    face: @|sfont|::Face,
+    px: u64,
+    origin_x: f32,
+    baseline_y: f32,
+    rgba: u32,
+    opacity: f32,
+    scratch: @mutable AtlasScratch,
+    i: u64,
+    count: u64
+)
+    terminates?
+{
+    let active: bool8 = i < count && i < scratch.glyphs.length;
+    match active {
+        true -> {
+            let g: |slayout|::Glyph = scratch.glyphs[i];
+            let slot: u32 = ensure_glyph(atlas, atlas_pixels, font_bytes, face, g.id, px, scratch);
+            match slot != |atl|::ATLAS_EMPTY && (slot as u64) < |atl|::ATLAS_MAX_ENTRIES {
+                true -> {
+                    let e: |atl|::AtlasEntry = atlas.entries[slot as u64];
+                    let gx: f32 = origin_x + |geo|::i32_to_f32(|cv|::narrow_i64_to_i32_saturating(g.x)) / 64.0f32 + |geo|::i32_to_f32(e.bearing_x as i32);
+                    let gy: f32 = baseline_y + |geo|::i32_to_f32(e.bearing_y as i32);
+                    let grect: |geo|::RectF = |geo|::rect_f(gx, gy, |geo|::u32_to_f32(e.w as u32), |geo|::u32_to_f32(e.h as u32));
+                    _ = |dl|::push_atlas_glyph(list, words, grect, e.u0, e.v0, e.u1, e.v1, rgba, opacity);
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition active {
+        true -> emit_glyph_run(list, words, atlas, atlas_pixels, font_bytes, face, px, origin_x, baseline_y, rgba, opacity, scratch, i + 1u64, count),
+        false -> {}
+    }
+}
+
+public machine push_text(
+    list: @mutable |dl|::DisplayList,
+    words: @mutable [u32],
+    atlas: @mutable |atl|::Atlas,
+    atlas_pixels: @mutable [u8],
+    font_bytes: @[u8],
+    face: @|sfont|::Face,
+    text: @[u8],
+    x: f32,
+    baseline_y: f32,
+    px: u64,
+    rgba: u32,
+    opacity: f32,
+    scratch: @mutable AtlasScratch
+) -> f32
+    terminates?
+{
+    let run: |slayout|::Line = |slayout|::line(font_bytes, face, text, px, @mutable scratch.glyphs[..]);
+    match run.ok && run.count > 0u64 {
+        true -> {
+            emit_glyph_run(list, words, atlas, atlas_pixels, font_bytes, face, px, x, baseline_y, rgba, opacity, scratch, 0u64, run.count);
+        },
+        false -> {}
+    };
+    let w: f32 = match run.ok {
+        true -> |geo|::i32_to_f32(|cv|::narrow_i64_to_i32_saturating(run.width)) / 64.0f32,
+        false -> 0.0f32
+    };
+    w
+}
+
+public machine push_text_in_rect(
+    list: @mutable |dl|::DisplayList,
+    words: @mutable [u32],
+    atlas: @mutable |atl|::Atlas,
+    atlas_pixels: @mutable [u8],
+    font_bytes: @[u8],
+    face: @|sfont|::Face,
+    area: |geo|::RectF,
+    text: @[u8],
+    px: u64,
+    rgba: u32,
+    opacity: f32,
+    align_h: u32,
+    scratch: @mutable AtlasScratch
+) -> f32
+    terminates?
+{
+    let run: |slayout|::Line = |slayout|::line(font_bytes, face, text, px, @mutable scratch.glyphs[..]);
+    let w_px: f32 = match run.ok {
+        true -> |geo|::i32_to_f32(|cv|::narrow_i64_to_i32_saturating(run.width)) / 64.0f32,
+        false -> 0.0f32
+    };
+    let asc: f32 = font_ascent_px(face, px);
+    let desc: f32 = font_descent_px(face, px);
+    let baseline_y: f32 = area.y + (area.h + asc + desc) * 0.5f32;
+    let x: f32 = match align_h {
+        1u32 -> area.x + (area.w - w_px) * 0.5f32,
+        2u32 -> area.x + area.w - w_px,
+        _ -> area.x
+    };
+    match run.ok && run.count > 0u64 {
+        true -> {
+            emit_glyph_run(list, words, atlas, atlas_pixels, font_bytes, face, px, x, baseline_y, rgba, opacity, scratch, 0u64, run.count);
+        },
+        false -> {}
+    };
+    w_px
+}
+
+public machine push_text_fitted(
+    list: @mutable |dl|::DisplayList,
+    words: @mutable [u32],
+    atlas: @mutable |atl|::Atlas,
+    atlas_pixels: @mutable [u8],
+    font_bytes: @[u8],
+    face: @|sfont|::Face,
+    area: |geo|::RectF,
+    text: @[u8],
+    px: u64,
+    rgba: u32,
+    opacity: f32,
+    scratch: @mutable AtlasScratch
+) -> f32
+    terminates?
+{
+    let max_26_6: i64 = (|geo|::f32_to_i32(area.w * 64.0f32)) as i64;
+    let fit: |slayout|::FitPrefix = |slayout|::fit_prefix(font_bytes, face, text, px, max_26_6, @mutable scratch.glyphs[..]);
+    let asc: f32 = font_ascent_px(face, px);
+    let desc: f32 = font_descent_px(face, px);
+    let baseline_y: f32 = area.y + (area.h + asc + desc) * 0.5f32;
+    match fit.ok && fit.count > 0u64 {
+        true -> {
+            emit_glyph_run(list, words, atlas, atlas_pixels, font_bytes, face, px, area.x, baseline_y, rgba, opacity, scratch, 0u64, fit.count);
+        },
+        false -> {}
+    };
+    let w: f32 = match fit.ok {
+        true -> |geo|::i32_to_f32(|cv|::narrow_i64_to_i32_saturating(fit.width)) / 64.0f32,
+        false -> 0.0f32
+    };
+    w
+}
+
+// ============================================================================
+// Crisp Vector Icon Baking via Illumination (`Vector`) into the Shared Atlas
+// ============================================================================
+
+machine scaled_coord(
+    origin_px: i32,
+    size_px: i32,
+    u_norm: i32
+) -> i32 {
+    // `u_norm` is in 0..240 (representing 0.0..24.0 viewBox in tenths).
+    origin_px *| 64 +| ((size_px *| u_norm *| 64) / 240)
+}
+
+machine stroke_seg(
+    dst: @mutable [u8],
+    surf: |idraw|::Surface,
+    ox: i32,
+    oy: i32,
+    sz: i32,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    w_tenths: i32,
+    scratch: @mutable AtlasScratch
+)
+    terminates?
+{
+    let edge: |ipath|::Edge = |ipath|::Edge {
+        x0: scaled_coord(ox, sz, x0),
+        y0: scaled_coord(oy, sz, y0),
+        x1: scaled_coord(ox, sz, x1),
+        y1: scaled_coord(oy, sz, y1)
+    };
+    scratch.edges[0] = edge;
+    let sr: i32 = |geo|::max_i32(32, (sz *| w_tenths *| 32) / 240);
+    let scount: u64 = |istroke|::round(@scratch.edges[..1u64], sr, @mutable scratch.stroke_edges[..]);
+    match scount > 0u64 && scount <= scratch.stroke_edges.length {
+        true -> {
+            _ = |idraw|::fill(dst, surf, @scratch.stroke_edges[..scount], false, 0xFFFF_FFFFu32, @mutable scratch.work[..]);
+        },
+        false -> {}
+    };
+}
+
+machine fill_tri(
+    dst: @mutable [u8],
+    surf: |idraw|::Surface,
+    ox: i32,
+    oy: i32,
+    sz: i32,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    x2: i32,
+    y2: i32,
+    scratch: @mutable AtlasScratch
+)
+    terminates?
+{
+    let ax: i32 = scaled_coord(ox, sz, x0);
+    let ay: i32 = scaled_coord(oy, sz, y0);
+    let bx: i32 = scaled_coord(ox, sz, x1);
+    let by: i32 = scaled_coord(oy, sz, y1);
+    let cx: i32 = scaled_coord(ox, sz, x2);
+    let cy: i32 = scaled_coord(oy, sz, y2);
+    scratch.edges[0] = |ipath|::Edge { x0: ax, y0: ay, x1: bx, y1: by };
+    scratch.edges[1] = |ipath|::Edge { x0: bx, y0: by, x1: cx, y1: cy };
+    scratch.edges[2] = |ipath|::Edge { x0: cx, y0: cy, x1: ax, y1: ay };
+    _ = |idraw|::fill(dst, surf, @scratch.edges[..3u64], false, 0xFFFF_FFFFu32, @mutable scratch.work[..]);
+}
+
+machine icon_rect(
+    dst: @mutable [u8],
+    surf: |idraw|::Surface,
+    ox: i32,
+    oy: i32,
+    sz: i32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    r: i32
+)
+    terminates?
+{
+    let rx: i32 = ox +| ((sz *| x) / 240);
+    let ry: i32 = oy +| ((sz *| y) / 240);
+    let rw: i32 = |geo|::max_i32(2, (sz *| w) / 240);
+    let rh: i32 = |geo|::max_i32(2, (sz *| h) / 240);
+    _ = |idraw|::rect(dst, surf, rx, ry, rw, rh, r, 0xFFFF_FFFFu32);
+}
+
+machine paint_icon_shapes(
+    dst: @mutable [u8],
+    surf: |idraw|::Surface,
+    ox: i32,
+    oy: i32,
+    sz: i32,
+    icon_id: u32,
+    scratch: @mutable AtlasScratch
+)
+    terminates?
+{
+    match {
+        icon_id == ICON_AUDIO_ON -> {
+            fill_tri(dst, surf, ox, oy, sz, 45, 120, 120, 58, 120, 182, scratch);
+            icon_rect(dst, surf, ox, oy, sz, 35, 90, 45, 60, 1);
+            stroke_seg(dst, surf, ox, oy, sz, 152, 88, 166, 120, 18, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 166, 120, 152, 152, 18, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 184, 64, 204, 120, 18, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 204, 120, 184, 176, 18, scratch);
+        },
+        icon_id == ICON_AUDIO_MUTE -> {
+            fill_tri(dst, surf, ox, oy, sz, 45, 120, 120, 58, 120, 182, scratch);
+            icon_rect(dst, surf, ox, oy, sz, 35, 90, 45, 60, 1);
+            stroke_seg(dst, surf, ox, oy, sz, 155, 85, 205, 155, 20, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 205, 85, 155, 155, 20, scratch);
+        },
+        icon_id == ICON_REWIND -> {
+            fill_tri(dst, surf, ox, oy, sz, 30, 120, 118, 62, 118, 178, scratch);
+            fill_tri(dst, surf, ox, oy, sz, 118, 120, 206, 62, 206, 178, scratch);
+        },
+        icon_id == ICON_PLAY -> {
+            fill_tri(dst, surf, ox, oy, sz, 64, 52, 194, 120, 64, 188, scratch);
+        },
+        icon_id == ICON_PAUSE -> {
+            icon_rect(dst, surf, ox, oy, sz, 58, 52, 44, 136, 2);
+            icon_rect(dst, surf, ox, oy, sz, 138, 52, 44, 136, 2);
+        },
+        icon_id == ICON_LINK -> {
+            stroke_seg(dst, surf, ox, oy, sz, 56, 120, 102, 74, 22, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 56, 120, 102, 166, 22, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 184, 120, 138, 74, 22, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 184, 120, 138, 166, 22, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 92, 120, 148, 120, 22, scratch);
+        },
+        icon_id == ICON_SLIDERS -> {
+            stroke_seg(dst, surf, ox, oy, sz, 36, 70, 204, 70, 18, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 36, 120, 204, 120, 18, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 36, 170, 204, 170, 18, scratch);
+            icon_rect(dst, surf, ox, oy, sz, 74, 48, 34, 44, 2);
+            icon_rect(dst, surf, ox, oy, sz, 142, 98, 34, 44, 2);
+            icon_rect(dst, surf, ox, oy, sz, 94, 148, 34, 44, 2);
+        },
+        icon_id == ICON_CLOSE -> {
+            stroke_seg(dst, surf, ox, oy, sz, 60, 60, 180, 180, 22, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 180, 60, 60, 180, 22, scratch);
+        },
+        icon_id == ICON_CHEVRON_DOWN -> {
+            stroke_seg(dst, surf, ox, oy, sz, 62, 92, 120, 152, 22, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 120, 152, 178, 92, 22, scratch);
+        },
+        icon_id == ICON_CHEVRON_RIGHT -> {
+            stroke_seg(dst, surf, ox, oy, sz, 92, 62, 152, 120, 22, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 152, 120, 92, 178, 22, scratch);
+        },
+        icon_id == ICON_POWER -> {
+            stroke_seg(dst, surf, ox, oy, sz, 120, 38, 120, 118, 22, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 72, 74, 54, 120, 22, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 54, 120, 80, 178, 22, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 80, 178, 160, 178, 22, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 160, 178, 186, 120, 22, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 186, 120, 168, 74, 22, scratch);
+        },
+        icon_id == ICON_SUN -> {
+            icon_rect(dst, surf, ox, oy, sz, 84, 84, 72, 72, |geo|::max_i32(2, (sz *| 36) / 240));
+            stroke_seg(dst, surf, ox, oy, sz, 120, 26, 120, 56, 18, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 120, 184, 120, 214, 18, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 26, 120, 56, 120, 18, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 184, 120, 214, 120, 18, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 54, 54, 74, 74, 18, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 166, 166, 186, 186, 18, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 186, 54, 166, 74, 18, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 74, 166, 54, 186, 18, scratch);
+        },
+        icon_id == ICON_LAYERS -> {
+            stroke_seg(dst, surf, ox, oy, sz, 120, 44, 204, 88, 18, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 204, 88, 120, 132, 18, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 120, 132, 36, 88, 18, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 36, 88, 120, 44, 18, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 36, 136, 120, 180, 18, scratch);
+            stroke_seg(dst, surf, ox, oy, sz, 120, 180, 204, 136, 18, scratch);
+        },
+        _ -> {
+            icon_rect(dst, surf, ox, oy, sz, 48, 48, 144, 144, 3);
+        }
+    };
+}
+
+public machine ensure_icon(
+    atlas: @mutable |atl|::Atlas,
+    atlas_pixels: @mutable [u8],
+    icon_id: u32,
+    px: u32,
+    scratch: @mutable AtlasScratch
+) -> u32
+    terminates?
+{
+    let key: u64 = |atl|::key_icon(icon_id, px);
+    let hit: u32 = |atl|::lookup(@$atlas, key);
+    let out: u32 = match hit != |atl|::ATLAS_EMPTY {
+        true -> hit,
+        false -> {
+            let sz: u32 = match px < 8u32 {
+                true -> 8u32,
+                false -> px
+            };
+            let idx: u32 = |atl|::allocate(atlas, key, sz, sz, 0, 0, 0);
+            match idx != |atl|::ATLAS_EMPTY && (idx as u64) < |atl|::ATLAS_MAX_ENTRIES {
+                false -> |atl|::ATLAS_EMPTY,
+                true -> {
+                    let e: |atl|::AtlasEntry = atlas.entries[idx as u64];
+                    clear_atlas_slot(atlas_pixels, atlas.width, e.x as u32, e.y as u32, e.w as u32, e.h as u32, 0u32);
+                    let surf: |idraw|::Surface = |idraw|::surface(atlas.width as u64, atlas.height as u64, (atlas.width as u64) *| 4u64);
+                    let clipped: |idraw|::Surface = |idraw|::clip(surf, e.x as i32, e.y as i32, e.w as i32, e.h as i32);
+                    paint_icon_shapes(atlas_pixels, clipped, e.x as i32, e.y as i32, |cv|::narrow_u32_to_i32_saturating(sz), icon_id, scratch);
+                    idx
+                }
+            }
+        }
+    };
+    out
+}
+
+public machine push_icon(
+    list: @mutable |dl|::DisplayList,
+    words: @mutable [u32],
+    atlas: @mutable |atl|::Atlas,
+    atlas_pixels: @mutable [u8],
+    area: |geo|::RectF,
+    icon_id: u32,
+    rgba: u32,
+    opacity: f32,
+    scratch: @mutable AtlasScratch
+) -> bool8
+    terminates?
+{
+    let min_side: f32 = match area.w < area.h {
+        true -> area.w,
+        false -> area.h
+    };
+    let px_i: i32 = |geo|::clamp_i32(|geo|::f32_to_i32(min_side + 0.5f32), 12, 48);
+    let slot: u32 = ensure_icon(atlas, atlas_pixels, icon_id, |cv|::narrow_i32_to_u32_saturating(px_i), scratch);
+    let pushed: bool8 = match slot != |atl|::ATLAS_EMPTY && (slot as u64) < |atl|::ATLAS_MAX_ENTRIES {
+        false -> false,
+        true -> {
+            let e: |atl|::AtlasEntry = atlas.entries[slot as u64];
+            let sz: f32 = |geo|::i32_to_f32(px_i);
+            let ix: f32 = area.x + (area.w - sz) * 0.5f32;
+            let iy: f32 = area.y + (area.h - sz) * 0.5f32;
+            |dl|::push_atlas_glyph(list, words, |geo|::rect_f(ix, iy, sz, sz), e.u0, e.v0, e.u1, e.v1, rgba, opacity)
+        }
+    };
+    pushed
+}

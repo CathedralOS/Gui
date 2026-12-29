@@ -1,0 +1,456 @@
+// CathedralOS/Gui v2 Specimen — Shared Pure-Omega Studio UI Showcase.
+// Demonstrates:
+//   - Luminous geometric backdrop (exercises Dual-Kawase frosted-glass blur)
+//   - Per-corner analytic SDF rounded cards with crisp 1px borders & analytic Gaussian shadows
+//   - Crisp TrueType typography via Scribe + Vector studio icons in the 512x512 shelf atlas
+//   - Flat-arena Flex layout, anchored auto-flipped frosted-glass popover, and interactive sliders
+use {omega}/language/core/numeric/numeric_conversion.omg as cv;
+use {gui_core}/geometry.omg as geo;
+use {gui_core}/layout.omg as lay;
+use {gui_scene}/style.omg as sty;
+use {gui_scene}/display_list.omg as dl;
+use {gui_scene}/atlas.omg as atl;
+use {gui_backend_software}/atlas_fill.omg as af;
+use {scribe}/font.omg as sfont;
+
+public const SPEC_W: u32 = 960u32;
+public const SPEC_H: u32 = 600u32;
+public const SPEC_RGBA_BYTES: u64 = 2304000u64;
+
+// Renders a vibrant geometric studio backdrop (deep navy gradient + luminous mint/indigo/amber bands)
+// so Dual-Kawase backdrop glass blur is unmistakably visible behind floating UI surfaces.
+public machine fill_backdrop(
+    rgba: @mutable [u8],
+    w: u32,
+    h: u32
+)
+    terminates?
+{
+    paint_rows(rgba, w, h, 0u32);
+}
+
+machine paint_rows(
+    rgba: @mutable [u8],
+    w: u32,
+    h: u32,
+    y: u32
+)
+    terminates?
+{
+    let active: bool8 = y < h;
+    match active {
+        true -> paint_row(rgba, w, h, y, 0u32),
+        false -> {}
+    };
+    transition active {
+        true -> paint_rows(rgba, w, h, y +| 1u32),
+        false -> {}
+    }
+}
+
+machine paint_row(
+    rgba: @mutable [u8],
+    w: u32,
+    h: u32,
+    y: u32,
+    x: u32
+)
+    terminates?
+{
+    let active: bool8 = x < w;
+    match active {
+        true -> {
+            let off: u64 = ((y as u64) *| (w as u64) +| (x as u64)) *| 4u64;
+            match off < 1000000000u64 && off + 4u64 <= rgba.length {
+                true -> {
+                    let fx: f32 = |geo|::u32_to_f32(x) / |geo|::u32_to_f32(w);
+                    let fy: f32 = |geo|::u32_to_f32(y) / |geo|::u32_to_f32(h);
+                    // Diagonal luminous ribbons + soft radial orbs behind glass surfaces.
+                    let dx1: f32 = fx - 0.30f32;
+                    let dy1: f32 = fy - 0.48f32;
+                    let orb1: f32 = 1.0f32 / (1.0f32 + (dx1 * dx1 + dy1 * dy1) * 18.0f32);
+                    let dx2: f32 = fx - 0.72f32;
+                    let dy2: f32 = fy - 0.56f32;
+                    let orb2: f32 = 1.0f32 / (1.0f32 + (dx2 * dx2 + dy2 * dy2) * 14.0f32);
+                    let dx3: f32 = fx - 0.54f32;
+                    let dy3: f32 = fy - 0.88f32;
+                    let orb3: f32 = 1.0f32 / (1.0f32 + (dx3 * dx3 + dy3 * dy3) * 26.0f32);
+                    let grid: bool8 = ((x % 48u32) == 0u32) || ((y % 48u32) == 0u32);
+                    let g_boost: f32 = match grid {
+                        true -> 12.0f32,
+                        false -> 0.0f32
+                    };
+                    let r: f32 = 14.0f32 + fy * 12.0f32 + orb1 * 48.0f32 + orb2 * 155.0f32 + orb3 * 220.0f32 + g_boost;
+                    let g: f32 = 18.0f32 + fx * 18.0f32 + orb1 * 185.0f32 + orb2 * 85.0f32 + orb3 * 145.0f32 + g_boost;
+                    let b: f32 = 28.0f32 + (1.0f32 - fy) * 24.0f32 + orb1 * 175.0f32 + orb2 * 235.0f32 + orb3 * 55.0f32 + g_boost * 1.4f32;
+                    let p: @mutable [u8] = @mutable rgba[off..(off + 4u64)];
+                    p[0] = |cv|::narrow_i32_to_u8_saturating(|geo|::clamp_i32(|geo|::f32_to_i32(r), 0, 255));
+                    p[1] = |cv|::narrow_i32_to_u8_saturating(|geo|::clamp_i32(|geo|::f32_to_i32(g), 0, 255));
+                    p[2] = |cv|::narrow_i32_to_u8_saturating(|geo|::clamp_i32(|geo|::f32_to_i32(b), 0, 255));
+                    p[3] = 255u8;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition active {
+        true -> paint_row(rgba, w, h, y, x +| 1u32),
+        false -> {}
+    }
+}
+
+machine push_slider(
+    list: @mutable |dl|::DisplayList,
+    words: @mutable [u32],
+    atlas: @mutable |atl|::Atlas,
+    atlas_px: @mutable [u8],
+    font_bytes: @[u8],
+    face: @|sfont|::Face,
+    label: @[u8],
+    val_str: @[u8],
+    area: |geo|::RectF,
+    frac: f32,
+    theme: |sty|::Theme,
+    scratch: @mutable |af|::AtlasScratch
+)
+    terminates?
+{
+    let lbl_r: |geo|::RectF = |geo|::rect_f(area.x, area.y, area.w - 44.0f32, 16.0f32);
+    let val_r: |geo|::RectF = |geo|::rect_f(area.x + area.w - 44.0f32, area.y, 44.0f32, 16.0f32);
+    _ = |af|::push_text_in_rect(list, words, atlas, atlas_px, font_bytes, face, lbl_r, label, 12u64, theme.text_secondary, 1.0f32, 0u32, scratch);
+    _ = |af|::push_text_in_rect(list, words, atlas, atlas_px, font_bytes, face, val_r, val_str, 12u64, theme.text_primary, 1.0f32, 2u32, scratch);
+    let track_y: f32 = area.y + 22.0f32;
+    let track: |geo|::RectF = |geo|::rect_f(area.x, track_y, area.w, 6.0f32);
+    _ = |dl|::push_box(list, words, track, |sty|::solid_box(theme.control_fill, 3.0f32));
+    let fill_w: f32 = area.w * |geo|::clamp_f32(frac, 0.0f32, 1.0f32);
+    match fill_w > 2.0f32 {
+        true -> {
+            _ = |dl|::push_box(list, words, |geo|::rect_f(area.x, track_y, fill_w, 6.0f32), |sty|::solid_box(theme.accent_border, 3.0f32));
+        },
+        false -> {}
+    };
+    let thumb_x: f32 = area.x + fill_w - 7.0f32;
+    let thumb: |sty|::BoxStyle = |sty|::BoxStyle {
+        fill_rgba: theme.accent_text,
+        fill_rgba_end: theme.accent_text,
+        gradient: |sty|::GRADIENT_NONE,
+        radii: |sty|::radii_all(7.0f32),
+        border: |sty|::Border { width: 1.5f32, rgba: theme.accent_border },
+        shadow: |sty|::Shadow { blur: 6.0f32, dx: 0.0f32, dy: 2.0f32, rgba: 0x0000_0099u32 },
+        glass_blur: 0.0f32,
+        opacity: 1.0f32
+    };
+    _ = |dl|::push_box(list, words, |geo|::rect_f(thumb_x, track_y - 4.0f32, 14.0f32, 14.0f32), thumb);
+}
+
+machine push_pill_btn(
+    list: @mutable |dl|::DisplayList,
+    words: @mutable [u32],
+    atlas: @mutable |atl|::Atlas,
+    atlas_px: @mutable [u8],
+    font_bytes: @[u8],
+    face: @|sfont|::Face,
+    r: |geo|::RectF,
+    label: @[u8],
+    active: bool8,
+    theme: |sty|::Theme,
+    scratch: @mutable |af|::AtlasScratch
+)
+    terminates?
+{
+    let fill: u32 = match active {
+        true -> theme.accent_fill,
+        false -> theme.control_fill
+    };
+    let border: u32 = match active {
+        true -> theme.accent_border,
+        false -> theme.control_border
+    };
+    let txt: u32 = match active {
+        true -> theme.accent_text,
+        false -> theme.text_primary
+    };
+    let box_st: |sty|::BoxStyle = |sty|::bordered_box(fill, r.h * 0.5f32, 1.0f32, border);
+    _ = |dl|::push_box(list, words, r, box_st);
+    _ = |af|::push_text_in_rect(list, words, atlas, atlas_px, font_bytes, face, r, label, 12u64, txt, 1.0f32, 1u32, scratch);
+}
+
+public machine build_specimen_display_list(
+    list: @mutable |dl|::DisplayList,
+    words: @mutable [u32],
+    atlas: @mutable |atl|::Atlas,
+    atlas_px: @mutable [u8],
+    font_bytes: @[u8],
+    face: @|sfont|::Face,
+    scratch: @mutable |af|::AtlasScratch
+)
+    terminates?
+{
+    let theme: |sty|::Theme = |sty|::theme_studio_dark();
+    |dl|::begin(list, SPEC_W, SPEC_H, 1.0f32);
+
+    // 1. Top Frosted-Glass Studio Header Bar
+    let top_bar: |geo|::RectF = |geo|::rect_f(16.0f32, 14.0f32, 928.0f32, 46.0f32);
+    _ = |dl|::push_box(list, words, top_bar, |sty|::glass_box(theme.glass_fill, 14.0f32, theme.glass_border, 16.0f32, 6.0f32, theme.shadow_rgba));
+    _ = |af|::push_icon(
+        list,
+        words,
+        atlas,
+        atlas_px,
+        |geo|::rect_f(28.0f32, 25.0f32, 24.0f32, 24.0f32),
+        |af|::ICON_LAYERS,
+        theme.accent_border,
+        1.0f32,
+        scratch
+    );
+    _ = |af|::push_text_in_rect(
+        list,
+        words,
+        atlas,
+        atlas_px,
+        font_bytes,
+        face,
+        |geo|::rect_f(58.0f32, 16.0f32, 240.0f32, 42.0f32),
+        "CathedralOS Gui v2 Specimen",
+        15u64,
+        theme.text_primary,
+        1.0f32,
+        0u32,
+        scratch
+    );
+
+    // View tabs inside header bar
+    push_pill_btn(list, words, atlas, atlas_px, font_bytes, face, |geo|::rect_f(370.0f32, 23.0f32, 56.0f32, 28.0f32), "3D", true, theme, scratch);
+    push_pill_btn(list, words, atlas, atlas_px, font_bytes, face, |geo|::rect_f(432.0f32, 23.0f32, 56.0f32, 28.0f32), "PCB", false, theme, scratch);
+    push_pill_btn(list, words, atlas, atlas_px, font_bytes, face, |geo|::rect_f(494.0f32, 23.0f32, 56.0f32, 28.0f32), "Fit", false, theme, scratch);
+    push_pill_btn(list, words, atlas, atlas_px, font_bytes, face, |geo|::rect_f(556.0f32, 23.0f32, 64.0f32, 28.0f32), "Logic", false, theme, scratch);
+
+    // Live telemetry pill on top-right
+    let badge: |geo|::RectF = |geo|::rect_f(742.0f32, 23.0f32, 188.0f32, 28.0f32);
+    _ = |dl|::push_box(list, words, badge, |sty|::bordered_box(theme.control_fill, 14.0f32, 1.0f32, theme.accent_border));
+    _ = |af|::push_text_in_rect(
+        list,
+        words,
+        atlas,
+        atlas_px,
+        font_bytes,
+        face,
+        badge,
+        "Zero-DOM | SDF + Kawase",
+        12u64,
+        theme.accent_text,
+        1.0f32,
+        1u32,
+        scratch
+    );
+
+    // 2. Left Frosted-Glass Inspector Card (over luminous teal orb)
+    let left_card: |geo|::RectF = |geo|::rect_f(24.0f32, 84.0f32, 272.0f32, 240.0f32);
+    _ = |dl|::push_box(list, words, left_card, |sty|::glass_box(theme.glass_fill, 16.0f32, theme.glass_border, 22.0f32, 10.0f32, theme.shadow_rgba));
+    _ = |af|::push_text_in_rect(
+        list,
+        words,
+        atlas,
+        atlas_px,
+        font_bytes,
+        face,
+        |geo|::rect_f(40.0f32, 98.0f32, 240.0f32, 22.0f32),
+        "HARDWARE KINEMATICS",
+        12u64,
+        theme.accent_border,
+        1.0f32,
+        0u32,
+        scratch
+    );
+    push_slider(
+        list,
+        words,
+        atlas,
+        atlas_px,
+        font_bytes,
+        face,
+        "Clamshell Hinge",
+        "155 deg",
+        |geo|::rect_f(40.0f32, 132.0f32, 240.0f32, 36.0f32),
+        0.94f32,
+        theme,
+        scratch
+    );
+    push_slider(
+        list,
+        words,
+        atlas,
+        atlas_px,
+        font_bytes,
+        face,
+        "Explode Assembly",
+        "35%",
+        |geo|::rect_f(40.0f32, 182.0f32, 240.0f32, 36.0f32),
+        0.35f32,
+        theme,
+        scratch
+    );
+    push_slider(
+        list,
+        words,
+        atlas,
+        atlas_px,
+        font_bytes,
+        face,
+        "Section Cutaway",
+        "62%",
+        |geo|::rect_f(40.0f32, 232.0f32, 240.0f32, 36.0f32),
+        0.62f32,
+        theme,
+        scratch
+    );
+    push_pill_btn(list, words, atlas, atlas_px, font_bytes, face, |geo|::rect_f(40.0f32, 282.0f32, 114.0f32, 28.0f32), "Translucent", true, theme, scratch);
+    push_pill_btn(list, words, atlas, atlas_px, font_bytes, face, |geo|::rect_f(166.0f32, 282.0f32, 114.0f32, 28.0f32), "Backlight Hi", false, theme, scratch);
+
+    // 3. Bottom Centered Frosted-Glass HUD Pill (matching AGS-101 studio HUD)
+    let hud_r: |geo|::RectF = |geo|::rect_f(206.0f32, 528.0f32, 548.0f32, 46.0f32);
+    _ = |dl|::push_box(list, words, hud_r, |sty|::glass_box(theme.glass_fill, 23.0f32, theme.glass_border, 20.0f32, 8.0f32, theme.shadow_rgba));
+    _ = |af|::push_icon(
+        list,
+        words,
+        atlas,
+        atlas_px,
+        |geo|::rect_f(224.0f32, 540.0f32, 22.0f32, 22.0f32),
+        |af|::ICON_AUDIO_ON,
+        theme.accent_border,
+        1.0f32,
+        scratch
+    );
+    // Inline volume bar
+    _ = |dl|::push_box(list, words, |geo|::rect_f(256.0f32, 548.0f32, 74.0f32, 6.0f32), |sty|::solid_box(theme.control_fill, 3.0f32));
+    _ = |dl|::push_box(list, words, |geo|::rect_f(256.0f32, 548.0f32, 56.0f32, 6.0f32), |sty|::solid_box(theme.accent_border, 3.0f32));
+    _ = |dl|::push_box(
+        list,
+        words,
+        |geo|::rect_f(306.0f32, 545.0f32, 12.0f32, 12.0f32),
+        |sty|::bordered_box(theme.accent_text, 6.0f32, 1.0f32, theme.accent_border)
+    );
+    push_pill_btn(list, words, atlas, atlas_px, font_bytes, face, |geo|::rect_f(344.0f32, 537.0f32, 46.0f32, 28.0f32), "QS", false, theme, scratch);
+    push_pill_btn(list, words, atlas, atlas_px, font_bytes, face, |geo|::rect_f(396.0f32, 537.0f32, 46.0f32, 28.0f32), "QL", false, theme, scratch);
+    push_pill_btn(list, words, atlas, atlas_px, font_bytes, face, |geo|::rect_f(448.0f32, 537.0f32, 56.0f32, 28.0f32), "Rew", false, theme, scratch);
+    push_pill_btn(list, words, atlas, atlas_px, font_bytes, face, |geo|::rect_f(510.0f32, 537.0f32, 86.0f32, 28.0f32), "Link P1", true, theme, scratch);
+    let io_anchor_i: |geo|::Rect = |geo|::rect(604, 537, 56, 28);
+    push_pill_btn(list, words, atlas, atlas_px, font_bytes, face, |geo|::to_rect_f(io_anchor_i), "IO", true, theme, scratch);
+    _ = |af|::push_text_in_rect(
+        list,
+        words,
+        atlas,
+        atlas_px,
+        font_bytes,
+        face,
+        |geo|::rect_f(668.0f32, 537.0f32, 76.0f32, 28.0f32),
+        "Saved!",
+        12u64,
+        theme.accent_border,
+        1.0f32,
+        1u32,
+        scratch
+    );
+
+    // 4. Anchored Auto-Flipped Frosted-Glass IO Popover (placed by core/layout::place_overlay!)
+    let vp: |geo|::Rect = |geo|::rect(0, 0, SPEC_W as i32, SPEC_H as i32);
+    let pop_i: |geo|::Rect = |lay|::place_overlay(io_anchor_i, |geo|::Size { w: 288, h: 212 }, vp, |lay|::EDGE_BOTTOM, |lay|::ALIGN_END, 12, 16);
+    let pop_r: |geo|::RectF = |geo|::to_rect_f(pop_i);
+    _ = |dl|::push_box(list, words, pop_r, |sty|::glass_box(theme.glass_fill, 16.0f32, theme.accent_border, 24.0f32, 12.0f32, theme.shadow_rgba));
+    _ = |af|::push_icon(
+        list,
+        words,
+        atlas,
+        atlas_px,
+        |geo|::rect_f(pop_r.x + 16.0f32, pop_r.y + 14.0f32, 18.0f32, 18.0f32),
+        |af|::ICON_SLIDERS,
+        theme.accent_border,
+        1.0f32,
+        scratch
+    );
+    _ = |af|::push_text_in_rect(
+        list,
+        words,
+        atlas,
+        atlas_px,
+        font_bytes,
+        face,
+        |geo|::rect_f(pop_r.x + 40.0f32, pop_r.y + 12.0f32, 180.0f32, 22.0f32),
+        "PERIPHERALS & IO",
+        12u64,
+        theme.text_primary,
+        1.0f32,
+        0u32,
+        scratch
+    );
+    push_slider(
+        list,
+        words,
+        atlas,
+        atlas_px,
+        font_bytes,
+        face,
+        "Boktai Solar Sensor",
+        "192",
+        |geo|::rect_f(pop_r.x + 16.0f32, pop_r.y + 46.0f32, pop_r.w - 32.0f32, 36.0f32),
+        0.75f32,
+        theme,
+        scratch
+    );
+    push_slider(
+        list,
+        words,
+        atlas,
+        atlas_px,
+        font_bytes,
+        face,
+        "WarioWare Gyro Tilt",
+        "+18",
+        |geo|::rect_f(pop_r.x + 16.0f32, pop_r.y + 96.0f32, pop_r.w - 32.0f32, 36.0f32),
+        0.59f32,
+        theme,
+        scratch
+    );
+    push_pill_btn(
+        list,
+        words,
+        atlas,
+        atlas_px,
+        font_bytes,
+        face,
+        |geo|::rect_f(pop_r.x + 16.0f32, pop_r.y + 146.0f32, 122.0f32, 28.0f32),
+        "Load BIOS",
+        false,
+        theme,
+        scratch
+    );
+    push_pill_btn(
+        list,
+        words,
+        atlas,
+        atlas_px,
+        font_bytes,
+        face,
+        |geo|::rect_f(pop_r.x + 150.0f32, pop_r.y + 146.0f32, 122.0f32, 28.0f32),
+        "Save .sav",
+        false,
+        theme,
+        scratch
+    );
+    _ = |af|::push_text_in_rect(
+        list,
+        words,
+        atlas,
+        atlas_px,
+        font_bytes,
+        face,
+        |geo|::rect_f(pop_r.x + 16.0f32, pop_r.y + 182.0f32, pop_r.w - 32.0f32, 20.0f32),
+        "BIOS: Clean-Room | Esc to close",
+        11u64,
+        theme.text_muted,
+        1.0f32,
+        0u32,
+        scratch
+    );
+}

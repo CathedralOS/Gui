@@ -1,0 +1,1372 @@
+// Pure-Omega TrueType (.ttf) geometric sans-serif font synthesizer.
+// Produces a valid sfnt binary covering .notdef and printable ASCII 32..126
+// into a caller-supplied buffer with zero heap allocation or OS dependencies.
+use {omega}/language/core/numeric/numeric_conversion.omg as cv;
+
+public const RECOMMENDED_BYTES: u64 = 16384u64;
+const GLYPH_COUNT: u64 = 96u64;
+const UPEM: u32 = 1000u32;
+const ASCENT: i32 = 800;
+const DESCENT: i32 = -200;
+const LINE_GAP: i32 = 100;
+const STROKE: i32 = 84;
+const HALF_S: i32 = 42;
+
+data GlyphDraft {
+    xs: [i32; 96];
+    ys: [i32; 96];
+    on: [bool8; 96];
+    ends: [u32; 12];
+    point_count: u32;
+    contour_count: u32;
+    advance: u32;
+}
+
+machine min_i32(
+    a: i32,
+    b: i32
+) -> i32 {
+    transition a < b {
+        true -> a,
+        false -> b
+    }
+}
+
+machine max_i32(
+    a: i32,
+    b: i32
+) -> i32 {
+    transition a > b {
+        true -> a,
+        false -> b
+    }
+}
+
+machine isqrt_u64(
+    n: u64
+) -> u64 {
+    transition n == 0u64 {
+        true -> 0u64,
+        false -> search(n, 1u64, 65535u64, 17u64)
+    }
+
+    machine search(
+        n: u64,
+        lo: u64,
+        hi: u64,
+        rem: u64
+    ) -> u64
+        terminates by rem
+    {
+        let mid: u64 = lo +| ((hi -| lo +| 1u64) / 2u64);
+        transition {
+            rem == 0u64 || lo >= hi -> lo,
+            mid *| mid <= n -> search(n, mid, hi, rem -| 1u64),
+            _ -> search(n, lo, mid -| 1u64, rem -| 1u64)
+        }
+    }
+}
+
+machine put_u8(
+    buf: @mutable [u8],
+    pos: u64,
+    v: u8
+) {
+    match pos < buf.length {
+        true -> {
+            buf[pos] = v;
+        },
+        false -> {}
+    };
+}
+
+machine put_u16(
+    buf: @mutable [u8],
+    pos: u64,
+    v: u32
+) {
+    put_u8(buf, pos, ((v >> 8u32) & 255u32) as u8);
+    put_u8(buf, pos +| 1u64, (v & 255u32) as u8);
+}
+
+machine put_i16(
+    buf: @mutable [u8],
+    pos: u64,
+    v: i32
+) {
+    let bits: u32 = |cv|::narrow_i32_to_u32_wrapping(v);
+    put_u16(buf, pos, bits & 65535u32);
+}
+
+machine put_u32(
+    buf: @mutable [u8],
+    pos: u64,
+    v: u32
+) {
+    put_u8(buf, pos, ((v >> 24u32) & 255u32) as u8);
+    put_u8(buf, pos +| 1u64, ((v >> 16u32) & 255u32) as u8);
+    put_u8(buf, pos +| 2u64, ((v >> 8u32) & 255u32) as u8);
+    put_u8(buf, pos +| 3u64, (v & 255u32) as u8);
+}
+
+machine zero_range(
+    buf: @mutable [u8],
+    pos: u64,
+    stop: u64
+)
+    terminates by stop -| pos
+{
+    match pos < stop && pos < buf.length {
+        true -> {
+            buf[pos] = 0u8;
+        },
+        false -> {}
+    };
+    transition pos < stop && pos < buf.length {
+        true -> zero_range(buf, pos + 1u64, stop),
+        false -> {}
+    }
+}
+
+machine pt(
+    g: @mutable GlyphDraft,
+    x: i32,
+    y: i32,
+    on_curve: bool8
+) {
+    let idx: u64 = g.point_count as u64;
+    match idx < g.xs.length {
+        true -> {
+            g.xs[idx] = x;
+            g.ys[idx] = y;
+            g.on[idx] = on_curve;
+            g.point_count = g.point_count +| 1u32;
+        },
+        false -> {}
+    };
+}
+
+machine end_contour(
+    g: @mutable GlyphDraft
+) {
+    let c: u64 = g.contour_count as u64;
+    match g.point_count > 0u32 && c < g.ends.length {
+        true -> {
+            g.ends[c] = g.point_count -| 1u32;
+            g.contour_count = g.contour_count +| 1u32;
+        },
+        false -> {}
+    };
+}
+
+// Clockwise solid rectangle (y-up font units).
+machine rect(
+    g: @mutable GlyphDraft,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32
+) {
+    pt(g, x0, y0, true);
+    pt(g, x0, y1, true);
+    pt(g, x1, y1, true);
+    pt(g, x1, y0, true);
+    end_contour(g);
+}
+
+// Counter-clockwise rectangular hole.
+machine hole_rect(
+    g: @mutable GlyphDraft,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32
+) {
+    pt(g, x0, y0, true);
+    pt(g, x1, y0, true);
+    pt(g, x1, y1, true);
+    pt(g, x0, y1, true);
+    end_contour(g);
+}
+
+// Clockwise rounded rectangle using quadratic TrueType corner curves.
+machine rrect(
+    g: @mutable GlyphDraft,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    r_in: i32
+) {
+    let hw: i32 = (x1 -| x0) / 2;
+    let hh: i32 = (y1 -| y0) / 2;
+    let r: i32 = min_i32(r_in, min_i32(hw, hh));
+    match r <= 0 {
+        true -> rect(g, x0, y0, x1, y1),
+        false -> {
+            pt(g, x0, y0 +| r, true);
+            pt(g, x0, y1 -| r, true);
+            pt(g, x0, y1, false);
+            pt(g, x0 +| r, y1, true);
+            pt(g, x1 -| r, y1, true);
+            pt(g, x1, y1, false);
+            pt(g, x1, y1 -| r, true);
+            pt(g, x1, y0 +| r, true);
+            pt(g, x1, y0, false);
+            pt(g, x1 -| r, y0, true);
+            pt(g, x0 +| r, y0, true);
+            pt(g, x0, y0, false);
+            end_contour(g);
+        }
+    };
+}
+
+// Counter-clockwise rounded rectangle hole.
+machine hole_rrect(
+    g: @mutable GlyphDraft,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    r_in: i32
+) {
+    let hw: i32 = (x1 -| x0) / 2;
+    let hh: i32 = (y1 -| y0) / 2;
+    let r: i32 = min_i32(r_in, min_i32(hw, hh));
+    match r <= 0 {
+        true -> hole_rect(g, x0, y0, x1, y1),
+        false -> {
+            pt(g, x0, y0 +| r, true);
+            pt(g, x0, y0, false);
+            pt(g, x0 +| r, y0, true);
+            pt(g, x1 -| r, y0, true);
+            pt(g, x1, y0, false);
+            pt(g, x1, y0 +| r, true);
+            pt(g, x1, y1 -| r, true);
+            pt(g, x1, y1, false);
+            pt(g, x1 -| r, y1, true);
+            pt(g, x0 +| r, y1, true);
+            pt(g, x0, y1, false);
+            pt(g, x0, y1 -| r, true);
+            end_contour(g);
+        }
+    };
+}
+
+// Clockwise thick line segment between (x0, y0) and (x1, y1) with half-width hw.
+machine seg(
+    g: @mutable GlyphDraft,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    hw: i32
+) {
+    let dx: i64 = (x1 as i64) -| (x0 as i64);
+    let dy: i64 = (y1 as i64) -| (y0 as i64);
+    let len2: u64 = |cv|::narrow_i64_to_u64_saturating((dx *| dx) +| (dy *| dy));
+    let len: i64 = |cv|::narrow_u64_to_i64_saturating(isqrt_u64(len2));
+    match len > 0 {
+        true -> {
+            let nx: i32 = |cv|::narrow_i64_to_i32_saturating(((-dy) *| (hw as i64)) / len);
+            let ny: i32 = |cv|::narrow_i64_to_i32_saturating((dx *| (hw as i64)) / len);
+            pt(g, x0 -| nx, y0 -| ny, true);
+            pt(g, x0 +| nx, y0 +| ny, true);
+            pt(g, x1 +| nx, y1 +| ny, true);
+            pt(g, x1 -| nx, y1 -| ny, true);
+            end_contour(g);
+        },
+        false -> {}
+    };
+}
+
+// Ring (outer rounded box with inner rounded hole).
+machine ring(
+    g: @mutable GlyphDraft,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    r: i32,
+    t: i32
+) {
+    rrect(g, x0, y0, x1, y1, r);
+    let ir: i32 = max_i32(0, r -| t);
+    hole_rrect(g, x0 +| t, y0 +| t, x1 -| t, y1 -| t, ir);
+}
+
+// Build .notdef and ASCII 32..126 glyphs.
+machine build_upper(
+    g: @mutable GlyphDraft,
+    ch: u32
+) {
+    let s: i32 = STROKE;
+    let hs: i32 = HALF_S;
+    match ch {
+        65u32 -> {
+            // A
+            g.advance = 620u32;
+            seg(g, 90, 0, 290, 700, hs);
+            seg(g, 330, 700, 530, 0, hs);
+            rect(g, 265, 635, 355, 700);
+            rect(g, 160, 200, 460, 200 +| s);
+        },
+        66u32 -> {
+            // B
+            g.advance = 600u32;
+            rrect(g, 80, 320, 500, 700, 120);
+            hole_rrect(g, 80 +| s, 320 +| s, 500 -| s, 700 -| s, 50);
+            rrect(g, 80, 0, 530, 404, 130);
+            hole_rrect(g, 80 +| s, s, 530 -| s, 404 -| s, 55);
+            rect(g, 80, 0, 80 +| s, 700);
+        },
+        67u32 -> {
+            // C
+            g.advance = 590u32;
+            rect(g, 80, 140, 80 +| s, 560);
+            rect(g, 200, 700 -| s, 510, 700);
+            rect(g, 200, 0, 510, s);
+            seg(g, 122, 560, 200, 658, hs);
+            seg(g, 122, 140, 200, 42, hs);
+            rect(g, 430, 530, 514, 658);
+            rect(g, 430, 42, 514, 170);
+        },
+        68u32 -> {
+            // D
+            g.advance = 620u32;
+            rrect(g, 80, 0, 540, 700, 190);
+            hole_rrect(g, 80 +| s, s, 540 -| s, 700 -| s, 110);
+            rect(g, 80, 0, 80 +| s, 700);
+            rect(g, 80, 0, 220, s);
+            rect(g, 80, 700 -| s, 220, 700);
+        },
+        69u32 -> {
+            // E
+            g.advance = 540u32;
+            rect(g, 80, 0, 80 +| s, 700);
+            rect(g, 80, 700 -| s, 470, 700);
+            rect(g, 80, 325, 430, 325 +| s);
+            rect(g, 80, 0, 470, s);
+        },
+        70u32 -> {
+            // F
+            g.advance = 520u32;
+            rect(g, 80, 0, 80 +| s, 700);
+            rect(g, 80, 700 -| s, 460, 700);
+            rect(g, 80, 325, 420, 325 +| s);
+        },
+        71u32 -> {
+            // G
+            g.advance = 620u32;
+            rect(g, 80, 140, 80 +| s, 560);
+            rect(g, 200, 700 -| s, 520, 700);
+            rect(g, 200, 0, 520, s);
+            seg(g, 122, 560, 200, 658, hs);
+            seg(g, 122, 140, 200, 42, hs);
+            rect(g, 456, 0, 540, 360);
+            rect(g, 330, 280, 540, 280 +| s);
+        },
+        72u32 -> {
+            // H
+            g.advance = 610u32;
+            rect(g, 80, 0, 80 +| s, 700);
+            rect(g, 530 -| s, 0, 530, 700);
+            rect(g, 80, 320, 530, 320 +| s);
+        },
+        73u32 -> {
+            // I
+            g.advance = 310u32;
+            rect(g, 113, 0, 113 +| s, 700);
+            rect(g, 60, 700 -| 68, 250, 700);
+            rect(g, 60, 0, 250, 68);
+        },
+        74u32 -> {
+            // J
+            g.advance = 500u32;
+            rect(g, 340, 140, 340 +| s, 700);
+            rect(g, 140, 0, 320, s);
+            seg(g, 382, 140, 320, 42, hs);
+            seg(g, 140, 42, 90, 150, hs);
+            rect(g, 240, 700 -| 72, 424, 700);
+        },
+        75u32 -> {
+            // K
+            g.advance = 580u32;
+            rect(g, 80, 0, 80 +| s, 700);
+            seg(g, 160, 310, 480, 700, hs);
+            seg(g, 240, 400, 500, 0, hs);
+        },
+        76u32 -> {
+            // L
+            g.advance = 510u32;
+            rect(g, 80, 0, 80 +| s, 700);
+            rect(g, 80, 0, 460, s);
+        },
+        77u32 -> {
+            // M
+            g.advance = 740u32;
+            rect(g, 80, 0, 80 +| s, 700);
+            rect(g, 660 -| s, 0, 660, 700);
+            seg(g, 125, 680, 370, 210, hs);
+            seg(g, 370, 210, 615, 680, hs);
+        },
+        78u32 -> {
+            // N
+            g.advance = 630u32;
+            rect(g, 80, 0, 80 +| s, 700);
+            rect(g, 550 -| s, 0, 550, 700);
+            seg(g, 125, 680, 505, 20, hs);
+        },
+        79u32 -> {
+            // O
+            g.advance = 640u32;
+            ring(g, 70, 0, 570, 700, 200, s);
+        },
+        80u32 -> {
+            // P
+            g.advance = 580u32;
+            rrect(g, 80, 280, 510, 700, 150);
+            hole_rrect(g, 80 +| s, 280 +| s, 510 -| s, 700 -| s, 75);
+            rect(g, 80, 0, 80 +| s, 700);
+        },
+        81u32 -> {
+            // Q
+            g.advance = 640u32;
+            ring(g, 70, 0, 570, 700, 200, s);
+            seg(g, 360, 180, 570, -40, hs);
+        },
+        82u32 -> {
+            // R
+            g.advance = 600u32;
+            rrect(g, 80, 300, 510, 700, 140);
+            hole_rrect(g, 80 +| s, 300 +| s, 510 -| s, 700 -| s, 68);
+            rect(g, 80, 0, 80 +| s, 700);
+            seg(g, 320, 330, 520, 0, hs);
+        },
+        83u32 -> {
+            // S
+            g.advance = 570u32;
+            rect(g, 150, 700 -| s, 450, 700);
+            rect(g, 80, 410, 80 +| s, 590);
+            seg(g, 122, 590, 170, 658, hs);
+            seg(g, 430, 658, 490, 580, hs);
+            seg(g, 110, 425, 460, 285, hs);
+            rect(g, 490 -| s, 110, 490, 290);
+            rect(g, 120, 0, 420, s);
+            seg(g, 448, 110, 400, 42, hs);
+            seg(g, 140, 42, 80, 130, hs);
+        },
+        84u32 -> {
+            // T
+            g.advance = 560u32;
+            rect(g, 40, 700 -| s, 520, 700);
+            rect(g, 280 -| hs, 0, 280 +| hs, 700);
+        },
+        85u32 -> {
+            // U
+            g.advance = 610u32;
+            rect(g, 80, 160, 80 +| s, 700);
+            rect(g, 530 -| s, 160, 530, 700);
+            rect(g, 190, 0, 420, s);
+            seg(g, 122, 160, 190, 42, hs);
+            seg(g, 488, 160, 420, 42, hs);
+        },
+        86u32 -> {
+            // V
+            g.advance = 600u32;
+            seg(g, 85, 700, 295, 0, hs);
+            seg(g, 305, 0, 515, 700, hs);
+            rect(g, 260, 0, 340, 65);
+        },
+        87u32 -> {
+            // W
+            g.advance = 780u32;
+            seg(g, 80, 700, 210, 0, hs);
+            seg(g, 215, 0, 390, 520, hs);
+            seg(g, 390, 520, 565, 0, hs);
+            seg(g, 570, 0, 700, 700, hs);
+        },
+        88u32 -> {
+            // X
+            g.advance = 590u32;
+            seg(g, 90, 700, 500, 0, hs);
+            seg(g, 500, 700, 90, 0, hs);
+        },
+        89u32 -> {
+            // Y
+            g.advance = 580u32;
+            seg(g, 80, 700, 290, 320, hs);
+            seg(g, 500, 700, 290, 320, hs);
+            rect(g, 290 -| hs, 0, 290 +| hs, 350);
+        },
+        90u32 -> {
+            // Z
+            g.advance = 560u32;
+            rect(g, 70, 700 -| s, 490, 700);
+            rect(g, 70, 0, 490, s);
+            seg(g, 470, 650, 90, 50, hs);
+        },
+        _ -> {}
+    };
+}
+
+machine build_lower(
+    g: @mutable GlyphDraft,
+    ch: u32
+) {
+    let s: i32 = 80;
+    let hs: i32 = 40;
+    match ch {
+        97u32 -> {
+            // a
+            g.advance = 530u32;
+            rect(g, 130, 500 -| s, 390, 500);
+            seg(g, 390, 460, 430, 390, hs);
+            rect(g, 390, 0, 390 +| s, 410);
+            ring(g, 70, 0, 470, 290, 120, s);
+        },
+        98u32 -> {
+            // b
+            g.advance = 560u32;
+            ring(g, 80, 0, 490, 500, 160, s);
+            rect(g, 80, 0, 80 +| s, 720);
+        },
+        99u32 -> {
+            // c
+            g.advance = 510u32;
+            rect(g, 75, 110, 75 +| s, 390);
+            rect(g, 175, 500 -| s, 430, 500);
+            rect(g, 175, 0, 430, s);
+            seg(g, 115, 390, 175, 460, hs);
+            seg(g, 115, 110, 175, 40, hs);
+        },
+        100u32 -> {
+            // d
+            g.advance = 560u32;
+            ring(g, 70, 0, 480, 500, 160, s);
+            rect(g, 480 -| s, 0, 480, 720);
+        },
+        101u32 -> {
+            // e
+            g.advance = 540u32;
+            ring(g, 70, 210, 470, 500, 120, s);
+            rect(g, 70, 110, 70 +| s, 260);
+            seg(g, 110, 110, 170, 40, hs);
+            rect(g, 170, 0, 445, s);
+        },
+        102u32 -> {
+            // f
+            g.advance = 360u32;
+            rect(g, 130, 0, 130 +| s, 600);
+            seg(g, 170, 600, 230, 680, hs);
+            rect(g, 220, 720 -| s, 330, 720);
+            rect(g, 50, 440, 310, 440 +| 72);
+        },
+        103u32 -> {
+            // g
+            g.advance = 560u32;
+            ring(g, 70, 20, 480, 500, 155, s);
+            rect(g, 480 -| s, -120, 480, 500);
+            seg(g, 440, -120, 370, -170, hs);
+            rect(g, 120, -200, 375, -200 +| 76);
+        },
+        104u32 -> {
+            // h
+            g.advance = 550u32;
+            rect(g, 80, 0, 80 +| s, 720);
+            rect(g, 80, 420, 390, 500);
+            seg(g, 390, 460, 440, 390, hs);
+            rect(g, 400, 0, 400 +| s, 400);
+        },
+        105u32 -> {
+            // i
+            g.advance = 270u32;
+            rect(g, 95, 0, 95 +| s, 500);
+            rrect(g, 90, 595, 180, 685, 45);
+        },
+        106u32 -> {
+            // j
+            g.advance = 290u32;
+            rect(g, 120, -120, 120 +| s, 500);
+            seg(g, 160, -120, 100, -170, hs);
+            rect(g, 30, -200, 110, -200 +| 74);
+            rrect(g, 115, 595, 205, 685, 45);
+        },
+        107u32 -> {
+            // k
+            g.advance = 520u32;
+            rect(g, 80, 0, 80 +| s, 720);
+            seg(g, 155, 210, 435, 500, hs);
+            seg(g, 235, 290, 455, 0, hs);
+        },
+        108u32 -> {
+            // l
+            g.advance = 270u32;
+            rect(g, 95, 0, 95 +| s, 720);
+        },
+        109u32 -> {
+            // m
+            g.advance = 790u32;
+            rect(g, 70, 0, 70 +| s, 500);
+            rect(g, 355, 0, 355 +| s, 460);
+            rect(g, 640, 0, 640 +| s, 430);
+            rect(g, 70, 420, 660, 500);
+        },
+        110u32 -> {
+            // n
+            g.advance = 550u32;
+            rect(g, 80, 0, 80 +| s, 500);
+            rect(g, 80, 420, 390, 500);
+            seg(g, 390, 460, 440, 390, hs);
+            rect(g, 400, 0, 400 +| s, 400);
+        },
+        111u32 -> {
+            // o
+            g.advance = 560u32;
+            ring(g, 70, 0, 490, 500, 170, s);
+        },
+        112u32 -> {
+            // p
+            g.advance = 560u32;
+            ring(g, 80, 0, 490, 500, 160, s);
+            rect(g, 80, -200, 80 +| s, 500);
+        },
+        113u32 -> {
+            // q
+            g.advance = 560u32;
+            ring(g, 70, 0, 480, 500, 160, s);
+            rect(g, 480 -| s, -200, 480, 500);
+        },
+        114u32 -> {
+            // r
+            g.advance = 380u32;
+            rect(g, 80, 0, 80 +| s, 500);
+            rect(g, 80, 420, 340, 500);
+        },
+        115u32 -> {
+            // s
+            g.advance = 490u32;
+            rect(g, 120, 500 -| s, 400, 500);
+            rect(g, 75, 290, 75 +| s, 430);
+            seg(g, 115, 300, 385, 200, hs);
+            rect(g, 415 -| s, 70, 415, 210);
+            rect(g, 85, 0, 375, s);
+        },
+        116u32 -> {
+            // t
+            g.advance = 370u32;
+            rect(g, 130, 70, 130 +| s, 660);
+            rect(g, 45, 425, 325, 425 +| 72);
+            rect(g, 175, 0, 325, 76);
+            seg(g, 170, 70, 195, 38, hs);
+        },
+        117u32 -> {
+            // u
+            g.advance = 550u32;
+            rect(g, 80, 110, 80 +| s, 500);
+            rect(g, 470 -| s, 0, 470, 500);
+            rect(g, 160, 0, 470, s);
+            seg(g, 120, 110, 165, 40, hs);
+        },
+        118u32 -> {
+            // v
+            g.advance = 520u32;
+            seg(g, 75, 500, 255, 0, hs);
+            seg(g, 265, 0, 445, 500, hs);
+            rect(g, 225, 0, 295, 55);
+        },
+        119u32 -> {
+            // w
+            g.advance = 700u32;
+            seg(g, 70, 500, 190, 0, hs);
+            seg(g, 195, 0, 350, 390, hs);
+            seg(g, 350, 390, 505, 0, hs);
+            seg(g, 510, 0, 630, 500, hs);
+        },
+        120u32 -> {
+            // x
+            g.advance = 510u32;
+            seg(g, 75, 500, 435, 0, hs);
+            seg(g, 435, 500, 75, 0, hs);
+        },
+        121u32 -> {
+            // y
+            g.advance = 520u32;
+            seg(g, 75, 500, 265, 20, hs);
+            seg(g, 445, 500, 165, -200, hs);
+        },
+        122u32 -> {
+            // z
+            g.advance = 490u32;
+            rect(g, 70, 500 -| s, 425, 500);
+            rect(g, 70, 0, 425, s);
+            seg(g, 405, 460, 90, 40, hs);
+        },
+        _ -> {}
+    };
+}
+
+machine build_digit(
+    g: @mutable GlyphDraft,
+    ch: u32
+) {
+    let s: i32 = STROKE;
+    let hs: i32 = HALF_S;
+    g.advance = 580u32;
+    match ch {
+        48u32 -> {
+            // 0
+            ring(g, 80, 0, 500, 700, 180, s);
+            seg(g, 180, 150, 400, 550, 28);
+        },
+        49u32 -> {
+            // 1
+            rect(g, 260, 0, 260 +| s, 700);
+            seg(g, 130, 555, 295, 675, hs);
+            rect(g, 120, 0, 460, 76);
+        },
+        50u32 -> {
+            // 2
+            rect(g, 130, 700 -| s, 430, 700);
+            seg(g, 145, 655, 95, 540, hs);
+            seg(g, 425, 655, 470, 550, hs);
+            rect(g, 416, 420, 500, 560);
+            seg(g, 465, 430, 100, 55, hs);
+            rect(g, 80, 0, 505, s);
+        },
+        51u32 -> {
+            // 3
+            rect(g, 100, 700 -| s, 440, 700);
+            rect(g, 416, 400, 500, 650);
+            rect(g, 200, 325, 475, 325 +| s);
+            rect(g, 416, 55, 500, 355);
+            rect(g, 100, 0, 440, s);
+        },
+        52u32 -> {
+            // 4
+            rect(g, 355, 0, 355 +| s, 700);
+            rect(g, 70, 210, 510, 210 +| s);
+            seg(g, 95, 245, 385, 685, hs);
+        },
+        53u32 -> {
+            // 5
+            rect(g, 95, 700 -| s, 485, 700);
+            rect(g, 95, 340, 95 +| s, 700);
+            rect(g, 95, 350, 435, 350 +| s);
+            rect(g, 416, 70, 500, 385);
+            rect(g, 95, 0, 440, s);
+        },
+        54u32 -> {
+            // 6
+            ring(g, 85, 0, 495, 405, 140, s);
+            rect(g, 85, 200, 85 +| s, 570);
+            seg(g, 127, 570, 220, 660, hs);
+            rect(g, 210, 700 -| s, 445, 700);
+        },
+        55u32 -> {
+            // 7
+            rect(g, 80, 700 -| s, 500, 700);
+            seg(g, 470, 650, 195, 0, hs);
+        },
+        56u32 -> {
+            // 8
+            ring(g, 95, 330, 485, 700, 125, s);
+            ring(g, 75, 0, 505, 414, 140, s);
+        },
+        57u32 -> {
+            // 9
+            ring(g, 85, 295, 495, 700, 140, s);
+            rect(g, 495 -| s, 130, 495, 500);
+            seg(g, 453, 130, 360, 40, hs);
+            rect(g, 135, 0, 370, s);
+        },
+        _ -> {}
+    };
+}
+
+machine build_punct(
+    g: @mutable GlyphDraft,
+    ch: u32
+) {
+    let s: i32 = 76;
+    let hs: i32 = 38;
+    match ch {
+        32u32 -> {
+            // space
+            g.advance = 310u32;
+        },
+        33u32 -> {
+            // !
+            g.advance = 300u32;
+            rect(g, 112, 220, 112 +| s, 700);
+            rrect(g, 106, 0, 194, 96, 44);
+        },
+        34u32 -> {
+            // "
+            g.advance = 380u32;
+            rect(g, 85, 470, 155, 700);
+            rect(g, 225, 470, 295, 700);
+        },
+        35u32 -> {
+            // #
+            g.advance = 590u32;
+            seg(g, 175, 20, 245, 680, 34);
+            seg(g, 355, 20, 425, 680, 34);
+            rect(g, 70, 430, 520, 498);
+            rect(g, 55, 195, 505, 263);
+        },
+        36u32 -> {
+            // $
+            g.advance = 570u32;
+            rect(g, 260, -80, 316, 760);
+            rect(g, 120, 620, 450, 692);
+            rect(g, 90, 380, 162, 620);
+            seg(g, 126, 390, 444, 270, 36);
+            rect(g, 408, 70, 480, 280);
+            rect(g, 110, 0, 440, 72);
+        },
+        37u32 -> {
+            // %
+            g.advance = 700u32;
+            ring(g, 60, 430, 280, 690, 110, 58);
+            ring(g, 420, 10, 640, 270, 110, 58);
+            seg(g, 130, 20, 570, 680, 34);
+        },
+        38u32 -> {
+            // &
+            g.advance = 600u32;
+            ring(g, 130, 390, 410, 700, 130, 70);
+            ring(g, 70, 0, 430, 380, 150, 74);
+            seg(g, 170, 410, 520, 10, 38);
+            seg(g, 350, 120, 520, 340, 36);
+        },
+        39u32 -> {
+            // '
+            g.advance = 220u32;
+            rect(g, 75, 470, 145, 700);
+        },
+        40u32 -> {
+            // (
+            g.advance = 340u32;
+            seg(g, 255, 720, 135, 510, hs);
+            rect(g, 97, 170, 173, 510);
+            seg(g, 135, 170, 255, -60, hs);
+        },
+        41u32 -> {
+            // )
+            g.advance = 340u32;
+            seg(g, 85, 720, 205, 510, hs);
+            rect(g, 167, 170, 243, 510);
+            seg(g, 205, 170, 85, -60, hs);
+        },
+        42u32 -> {
+            // *
+            g.advance = 460u32;
+            rect(g, 200, 330, 260, 690);
+            seg(g, 90, 420, 370, 600, 30);
+            seg(g, 370, 420, 90, 600, 30);
+        },
+        43u32 -> {
+            // +
+            g.advance = 540u32;
+            rect(g, 70, 290, 470, 290 +| s);
+            rect(g, 270 -| hs, 130, 270 +| hs, 526);
+        },
+        44u32 -> {
+            // ,
+            g.advance = 270u32;
+            rect(g, 95, 0, 180, 105);
+            seg(g, 145, 40, 85, -120, 32);
+        },
+        45u32 -> {
+            // -
+            g.advance = 380u32;
+            rect(g, 60, 285, 320, 285 +| s);
+        },
+        46u32 -> {
+            // .
+            g.advance = 270u32;
+            rrect(g, 85, 0, 185, 100, 46);
+        },
+        47u32 -> {
+            // /
+            g.advance = 430u32;
+            seg(g, 90, -40, 340, 720, hs);
+        },
+        58u32 -> {
+            // :
+            g.advance = 280u32;
+            rrect(g, 90, 40, 190, 140, 46);
+            rrect(g, 90, 390, 190, 490, 46);
+        },
+        59u32 -> {
+            // ;
+            g.advance = 280u32;
+            rrect(g, 90, 390, 190, 490, 46);
+            rect(g, 95, 20, 185, 120);
+            seg(g, 145, 50, 85, -110, 32);
+        },
+        60u32 -> {
+            // <
+            g.advance = 540u32;
+            seg(g, 450, 560, 95, 330, hs);
+            seg(g, 95, 330, 450, 100, hs);
+        },
+        61u32 -> {
+            // =
+            g.advance = 540u32;
+            rect(g, 70, 400, 470, 400 +| s);
+            rect(g, 70, 190, 470, 190 +| s);
+        },
+        62u32 -> {
+            // >
+            g.advance = 540u32;
+            seg(g, 90, 560, 445, 330, hs);
+            seg(g, 445, 330, 90, 100, hs);
+        },
+        63u32 -> {
+            // ?
+            g.advance = 510u32;
+            rect(g, 100, 700 -| s, 390, 700);
+            rect(g, 355, 420, 435, 660);
+            seg(g, 395, 430, 250, 290, hs);
+            rect(g, 212, 200, 288, 310);
+            rrect(g, 206, 0, 294, 96, 44);
+        },
+        64u32 -> {
+            // @
+            g.advance = 740u32;
+            ring(g, 60, -40, 680, 690, 250, 64);
+            ring(g, 210, 150, 530, 500, 130, 60);
+        },
+        91u32 -> {
+            // [
+            g.advance = 330u32;
+            rect(g, 80, -70, 80 +| s, 720);
+            rect(g, 80, 720 -| s, 275, 720);
+            rect(g, 80, -70, 275, -70 +| s);
+        },
+        92u32 -> {
+            // backslash
+            g.advance = 430u32;
+            seg(g, 90, 720, 340, -40, hs);
+        },
+        93u32 -> {
+            // ]
+            g.advance = 330u32;
+            rect(g, 250 -| s, -70, 250, 720);
+            rect(g, 55, 720 -| s, 250, 720);
+            rect(g, 55, -70, 250, -70 +| s);
+        },
+        94u32 -> {
+            // ^
+            g.advance = 500u32;
+            seg(g, 90, 420, 250, 690, hs);
+            seg(g, 250, 690, 410, 420, hs);
+        },
+        95u32 -> {
+            // _
+            g.advance = 500u32;
+            rect(g, 20, -140, 480, -140 +| 72);
+        },
+        96u32 -> {
+            // `
+            g.advance = 320u32;
+            seg(g, 90, 700, 230, 540, 34);
+        },
+        123u32 -> {
+            // {
+            g.advance = 370u32;
+            rect(g, 165, 360, 235, 650);
+            rect(g, 165, 0, 235, 290);
+            rect(g, 165, 645, 315, 715);
+            rect(g, 165, -60, 315, 10);
+            seg(g, 200, 370, 95, 325, 34);
+            seg(g, 95, 325, 200, 280, 34);
+        },
+        124u32 -> {
+            // |
+            g.advance = 280u32;
+            rect(g, 104, -100, 176, 740);
+        },
+        125u32 -> {
+            // }
+            g.advance = 370u32;
+            rect(g, 135, 360, 205, 650);
+            rect(g, 135, 0, 205, 290);
+            rect(g, 55, 645, 205, 715);
+            rect(g, 55, -60, 205, 10);
+            seg(g, 170, 370, 275, 325, 34);
+            seg(g, 275, 325, 170, 280, 34);
+        },
+        126u32 -> {
+            // ~
+            g.advance = 540u32;
+            seg(g, 70, 320, 195, 430, 36);
+            seg(g, 195, 430, 345, 270, 36);
+            seg(g, 345, 270, 470, 380, 36);
+        },
+        _ -> {
+            // .notdef (empty box outline)
+            g.advance = 560u32;
+            rect(g, 80, 0, 480, 700);
+            hole_rect(g, 150, 70, 410, 630);
+        }
+    };
+}
+
+machine draft_glyph(
+    glyph_id: u64
+) -> GlyphDraft {
+    mutable g: GlyphDraft;
+    g.advance = 560u32;
+    let ch: u32 = match glyph_id == 0u64 {
+        true -> 0u32,
+        false -> |cv|::narrow_u64_to_u32_saturating(glyph_id +| 31u64)
+    };
+    match {
+        ch >= 65u32 && ch <= 90u32 -> build_upper(@mutable g, ch),
+        ch >= 97u32 && ch <= 122u32 -> build_lower(@mutable g, ch),
+        ch >= 48u32 && ch <= 57u32 -> build_digit(@mutable g, ch),
+        _ -> build_punct(@mutable g, ch)
+    };
+    g
+}
+
+data BBox [copy] {
+    xmin: i32;
+    ymin: i32;
+    xmax: i32;
+    ymax: i32;
+}
+
+machine compute_bbox(
+    g: @GlyphDraft,
+    i: u64,
+    b: BBox
+) -> BBox
+    terminates by g.xs.length -| i
+{
+    let n: u64 = g.point_count as u64;
+    let next: BBox = match i < n && i < g.xs.length {
+        true -> BBox {
+                xmin: min_i32(b.xmin, g.xs[i]),
+                ymin: min_i32(b.ymin, g.ys[i]),
+                xmax: max_i32(b.xmax, g.xs[i]),
+                ymax: max_i32(b.ymax, g.ys[i])
+            },
+        false -> b
+    };
+    transition i < n && i < g.xs.length {
+        true -> compute_bbox(g, i + 1u64, next),
+        false -> b
+    }
+}
+
+machine delta_flag(
+    d: i32,
+    short_bit: u8,
+    same_bit: u8
+) -> u8 {
+    transition {
+        d == 0 -> same_bit,
+        d > 0 && d <= 255 -> short_bit | same_bit,
+        d < 0 && d >= -255 -> short_bit,
+        _ -> 0u8
+    }
+}
+
+machine emit_flags(
+    g: @GlyphDraft,
+    out: @mutable [u8],
+    pos: u64,
+    i: u64,
+    px: i32,
+    py: i32
+) -> u64
+    terminates by g.xs.length -| i
+{
+    let n: u64 = g.point_count as u64;
+    let active: bool8 = i < n && i < g.xs.length;
+    let nx: i32 = match active {
+        true -> g.xs[i],
+        false -> px
+    };
+    let ny: i32 = match active {
+        true -> g.ys[i],
+        false -> py
+    };
+    match active {
+        true -> {
+            let on_b: u8 = match g.on[i] {
+                true -> 1u8,
+                false -> 0u8
+            };
+            let fx: u8 = delta_flag(nx -| px, 2u8, 16u8);
+            let fy: u8 = delta_flag(ny -| py, 4u8, 32u8);
+            put_u8(out, pos, on_b | fx | fy);
+        },
+        false -> {}
+    };
+    transition active {
+        true -> emit_flags(g, out, pos +| 1u64, i + 1u64, nx, ny),
+        false -> pos
+    }
+}
+
+machine emit_axis(
+    g: @GlyphDraft,
+    out: @mutable [u8],
+    pos: u64,
+    i: u64,
+    prev: i32,
+    vertical: bool8
+) -> u64
+    terminates by g.xs.length -| i
+{
+    let n: u64 = g.point_count as u64;
+    let active: bool8 = i < n && i < g.xs.length;
+    let cur: i32 = match active {
+        true ->
+            match vertical {
+                true -> g.ys[i],
+                false -> g.xs[i]
+            },
+        false -> prev
+    };
+    let d: i32 = cur -| prev;
+    let next_pos: u64 = match active {
+        false -> pos,
+        true ->
+            match {
+                d == 0 -> pos,
+                d > 0 && d <= 255 -> {
+                    put_u8(out, pos, d as u8);
+                    pos +| 1u64
+                },
+                d < 0 && d >= -255 -> {
+                    put_u8(out, pos, (0 -| d) as u8);
+                    pos +| 1u64
+                },
+                _ -> {
+                    put_i16(out, pos, d);
+                    pos +| 2u64
+                }
+            }
+    };
+    transition active {
+        true -> emit_axis(g, out, next_pos, i + 1u64, cur, vertical),
+        false -> pos
+    }
+}
+
+machine emit_ends(
+    g: @GlyphDraft,
+    out: @mutable [u8],
+    pos: u64,
+    i: u64
+) -> u64
+    terminates by g.ends.length -| i
+{
+    let c: u64 = g.contour_count as u64;
+    let active: bool8 = i < c && i < g.ends.length;
+    match active {
+        true -> put_u16(out, pos, g.ends[i]),
+        false -> {}
+    };
+    transition active {
+        true -> emit_ends(g, out, pos +| 2u64, i + 1u64),
+        false -> pos
+    }
+}
+
+machine emit_glyph(
+    g: @GlyphDraft,
+    out: @mutable [u8],
+    pos: u64
+) -> u64 {
+    let empty: bool8 = g.point_count == 0u32 || g.contour_count == 0u32;
+    let end_pos: u64 = match empty {
+        true -> pos,
+        false -> {
+            let init: BBox = BBox { xmin: g.xs[0], ymin: g.ys[0], xmax: g.xs[0], ymax: g.ys[0] };
+            let bb: BBox = compute_bbox(g, 1u64, init);
+            put_i16(out, pos, |cv|::narrow_u32_to_i32_saturating(g.contour_count));
+            put_i16(out, pos +| 2u64, bb.xmin);
+            put_i16(out, pos +| 4u64, bb.ymin);
+            put_i16(out, pos +| 6u64, bb.xmax);
+            put_i16(out, pos +| 8u64, bb.ymax);
+            let p1: u64 = emit_ends(g, out, pos +| 10u64, 0u64);
+            put_u16(out, p1, 0u32);
+            let p2: u64 = emit_flags(g, out, p1 +| 2u64, 0u64, 0, 0);
+            let p3: u64 = emit_axis(g, out, p2, 0u64, 0, false);
+            let p4: u64 = emit_axis(g, out, p3, 0u64, 0, true);
+            // Align each glyph record to 2 bytes.
+            let rem: u64 = (p4 -| pos) % 2u64;
+            match rem == 1u64 {
+                true -> {
+                    put_u8(out, p4, 0u8);
+                    p4 +| 1u64
+                },
+                false -> p4
+            }
+        }
+    };
+    end_pos
+}
+
+machine write_dir_entry(
+    out: @mutable [u8],
+    index: u64,
+    tag: u32,
+    offset: u64,
+    size: u64
+) {
+    let base: u64 = 12u64 +| index *| 16u64;
+    put_u32(out, base, tag);
+    put_u32(out, base +| 4u64, 0u32);
+    put_u32(out, base +| 8u64, |cv|::narrow_u64_to_u32_saturating(offset));
+    put_u32(out, base +| 12u64, |cv|::narrow_u64_to_u32_saturating(size));
+}
+
+machine emit_all_glyphs(
+    out: @mutable [u8],
+    hmtx_base: u64,
+    loca_base: u64,
+    glyf_base: u64,
+    cursor: u64,
+    i: u64
+) -> u64
+    terminates by GLYPH_COUNT -| i
+{
+    let active: bool8 = i < GLYPH_COUNT;
+    let next_cursor: u64 = match active {
+        true -> {
+            let g: GlyphDraft = draft_glyph(i);
+            put_u16(out, hmtx_base +| i *| 4u64, g.advance);
+            put_i16(out, hmtx_base +| i *| 4u64 +| 2u64, 0);
+            put_u32(out, loca_base +| i *| 4u64, |cv|::narrow_u64_to_u32_saturating(cursor -| glyf_base));
+            emit_glyph(@g, out, cursor)
+        },
+        false -> cursor
+    };
+    transition active {
+        true -> emit_all_glyphs(out, hmtx_base, loca_base, glyf_base, next_cursor, i + 1u64),
+        false -> cursor
+    }
+}
+
+// Synthesize a valid TrueType font into `out`.
+// Returns total bytes written, or 0 if `out` is too small.
+public machine build(
+    out: @mutable [u8]
+) -> u64 {
+    // Fixed table layout (all 4-byte aligned):
+    //   0..124   : sfnt header + 7 table directory entries
+    //   124..168 : cmap (44 bytes)
+    //   168..224 : head (54 bytes + 2 pad)
+    //   224..260 : hhea (36 bytes)
+    //   260..292 : maxp (32 bytes)
+    //   292..676 : hmtx (96 * 4 = 384 bytes)
+    //   676..1064: loca (97 * 4 = 388 bytes)
+    //   1064..   : glyf (variable, 4-byte padded at end)
+    let cmap_off: u64 = 124u64;
+    let cmap_len: u64 = 44u64;
+    let head_off: u64 = 168u64;
+    let head_len: u64 = 54u64;
+    let hhea_off: u64 = 224u64;
+    let hhea_len: u64 = 36u64;
+    let maxp_off: u64 = 260u64;
+    let maxp_len: u64 = 32u64;
+    let hmtx_off: u64 = 292u64;
+    let hmtx_len: u64 = GLYPH_COUNT *| 4u64;
+    let loca_off: u64 = 676u64;
+    let loca_len: u64 = (GLYPH_COUNT +| 1u64) *| 4u64;
+    let glyf_off: u64 = 1064u64;
+
+    let total: u64 = match out.length < 4096u64 {
+        true -> 0u64,
+        false -> {
+            zero_range(out, 0u64, glyf_off);
+
+            // Offset table: sfntVersion = 0x00010000, numTables = 7.
+            put_u32(out, 0u64, 65536u32);
+            put_u16(out, 4u64, 7u32);
+            put_u16(out, 6u64, 64u32);
+            put_u16(out, 8u64, 2u32);
+            put_u16(out, 10u64, 48u32);
+
+            // cmap: version 0, 1 subtable (Windows 3, Unicode BMP 1, offset 12), format 4.
+            put_u16(out, cmap_off, 0u32);
+            put_u16(out, cmap_off +| 2u64, 1u32);
+            put_u16(out, cmap_off +| 4u64, 3u32);
+            put_u16(out, cmap_off +| 6u64, 1u32);
+            put_u32(out, cmap_off +| 8u64, 12u32);
+            let f4: u64 = cmap_off +| 12u64;
+            put_u16(out, f4, 4u32);
+            put_u16(out, f4 +| 2u64, 32u32);
+            put_u16(out, f4 +| 4u64, 0u32);
+            put_u16(out, f4 +| 6u64, 4u32);
+            put_u16(out, f4 +| 8u64, 4u32);
+            put_u16(out, f4 +| 10u64, 1u32);
+            put_u16(out, f4 +| 12u64, 0u32);
+            put_u16(out, f4 +| 14u64, 126u32);
+            put_u16(out, f4 +| 16u64, 65535u32);
+            put_u16(out, f4 +| 18u64, 0u32);
+            put_u16(out, f4 +| 20u64, 32u32);
+            put_u16(out, f4 +| 22u64, 65535u32);
+            put_u16(out, f4 +| 24u64, 65505u32);
+            put_u16(out, f4 +| 26u64, 1u32);
+            put_u16(out, f4 +| 28u64, 0u32);
+            put_u16(out, f4 +| 30u64, 0u32);
+
+            // head (54 bytes): version 1.0, magic 0x5F0F3CF5, upem 1000, long loca (1).
+            put_u32(out, head_off, 65536u32);
+            put_u32(out, head_off +| 12u64, 0x5f0f3cf5u32);
+            put_u16(out, head_off +| 18u64, UPEM);
+            put_i16(out, head_off +| 36u64, 0);
+            put_i16(out, head_off +| 38u64, DESCENT);
+            put_i16(out, head_off +| 40u64, 800);
+            put_i16(out, head_off +| 42u64, ASCENT);
+            put_u16(out, head_off +| 50u64, 1u32);
+
+            // hhea (36 bytes): ascent, descent, lineGap, numberOfHMetrics = 96.
+            put_u32(out, hhea_off, 65536u32);
+            put_i16(out, hhea_off +| 4u64, ASCENT);
+            put_i16(out, hhea_off +| 6u64, DESCENT);
+            put_i16(out, hhea_off +| 8u64, LINE_GAP);
+            put_u16(out, hhea_off +| 10u64, 800u32);
+            put_u16(out, hhea_off +| 34u64, GLYPH_COUNT as u32);
+
+            // maxp (32 bytes): version 1.0, numGlyphs = 96.
+            put_u32(out, maxp_off, 65536u32);
+            put_u16(out, maxp_off +| 4u64, GLYPH_COUNT as u32);
+            put_u16(out, maxp_off +| 6u64, 96u32);
+            put_u16(out, maxp_off +| 8u64, 12u32);
+
+            // Emit all glyphs into glyf while filling hmtx and loca.
+            let glyf_end: u64 = emit_all_glyphs(out, hmtx_off, loca_off, glyf_off, glyf_off, 0u64);
+            let glyf_len: u64 = glyf_end -| glyf_off;
+            put_u32(out, loca_off +| GLYPH_COUNT *| 4u64, |cv|::narrow_u64_to_u32_saturating(glyf_len));
+
+            let pad: u64 = (4u64 -| (glyf_end % 4u64)) % 4u64;
+            let final_len: u64 = glyf_end +| pad;
+            zero_range(out, glyf_end, final_len);
+
+            // Write sorted table directory entries.
+            write_dir_entry(out, 0u64, 0x636d6170u32, cmap_off, cmap_len);
+            write_dir_entry(out, 1u64, 0x676c7966u32, glyf_off, glyf_len);
+            write_dir_entry(out, 2u64, 0x68656164u32, head_off, head_len);
+            write_dir_entry(out, 3u64, 0x68686561u32, hhea_off, hhea_len);
+            write_dir_entry(out, 4u64, 0x686d7478u32, hmtx_off, hmtx_len);
+            write_dir_entry(out, 5u64, 0x6c6f6361u32, loca_off, loca_len);
+            write_dir_entry(out, 6u64, 0x6d617870u32, maxp_off, maxp_len);
+
+            match final_len <= out.length {
+                true -> final_len,
+                false -> 0u64
+            }
+        }
+    };
+    total
+}

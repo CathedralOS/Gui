@@ -1,0 +1,348 @@
+// Backend-agnostic flat packed 2D Display List (`GUI2` contract).
+//
+// Each draw instance is 24 u32 words (96 bytes = 6 x vec4, naturally aligned for
+// Metal MSL, WebGPU WGSL, WebGL 2 GLSL ES 3.00, and pure-Omega CPU software rendering):
+//   w[0..3]   rect_xywh     : f32 x, y, w, h (logical CSS/device pixels; subpixel smooth)
+//   w[4..7]   clip_xywh     : f32 cx, cy, cw, ch (analytic scissor / rounded clip rect)
+//   w[8..11]  shape_shadow  :
+//       w[8]  = r_tl_16 (low u16, 1/16 px) | r_tr_16 (high u16)
+//       w[9]  = r_br_16 (low u16, 1/16 px) | r_bl_16 (high u16)
+//       w[10] = border_w_16 (low u16)      | shadow_blur_16 (high u16)
+//       w[11] = shadow_dx_16 (low i16)     | shadow_dy_16 (high i16)
+//   w[12..15] colors        : fill_rgba0, fill_rgba1, border_rgba, shadow_rgba (0xRRGGBBAA)
+//   w[16..19] uv_params     : f32 u0, v0, u1, v1 (atlas UV or ext-tex UV or glass blur strength in u0)
+//   w[20..23] meta          :
+//       w[20] = prim_kind (low 8 bits) | flags (bits 8..31)
+//       w[21] = opacity_u16 (low 16 bits, 0..65535) | tex_slot (high 16 bits)
+//       w[22] = clip_radius_16 (low 16 bits, 1/16 px) | extra (high 16 bits)
+//       w[23] = reserved (0)
+//
+// Zero GPU handles, zero heap allocation, zero OS dependencies (`reaches none`).
+use {omega}/language/core/float/float.omg;
+use {omega}/language/core/numeric/numeric_conversion.omg as cv;
+use {gui_core}/geometry.omg as geo;
+use style.omg as st;
+
+public const DISPLAY_LIST_MAGIC: u32 = 0x4755_4932u32; // "GUI2"
+public const INSTANCE_WORDS: u64 = 24u64;
+
+public const PRIM_SDF_BOX: u32 = 0u32;
+public const PRIM_GLASS_BLUR: u32 = 1u32;
+public const PRIM_ATLAS_ALPHA: u32 = 2u32;
+public const PRIM_ATLAS_RGBA: u32 = 3u32;
+public const PRIM_EXT_TEX: u32 = 4u32;
+public const PRIM_SDF_SHADOW: u32 = 5u32;
+
+public const FLAG_GRAD_VERT: u32 = 1u32 << 8u32;
+public const FLAG_GRAD_HORIZ: u32 = 2u32 << 8u32;
+public const FLAG_GRAD_RADIAL: u32 = 4u32 << 8u32;
+
+public data DisplayList {
+    width: u32;
+    height: u32;
+    dpr_milli: u32;
+    count: u32;
+    has_glass: bool8;
+    generation: u32;
+    clip: |geo|::RectF;
+    clip_radius: f32;
+}
+
+public machine begin(
+    dl: @mutable DisplayList,
+    width: u32,
+    height: u32,
+    dpr: f32
+) {
+    let clamped_dpr: f32 = |geo|::clamp_f32(dpr, 0.5f32, 4.0f32);
+    dl.width = width;
+    dl.height = height;
+    dl.dpr_milli = |cv|::narrow_i32_to_u32_saturating(|geo|::f32_to_i32(clamped_dpr * 1000.0f32 + 0.5f32));
+    dl.count = 0u32;
+    dl.has_glass = false;
+    dl.generation = dl.generation +% 1u32;
+    dl.clip = |geo|::rect_f(0.0f32, 0.0f32, |geo|::u32_to_f32(width), |geo|::u32_to_f32(height));
+    dl.clip_radius = 0.0f32;
+}
+
+public machine set_clip(
+    dl: @mutable DisplayList,
+    clip: |geo|::RectF,
+    radius: f32
+) {
+    dl.clip = clip;
+    dl.clip_radius = match radius > 0.0f32 {
+        true -> radius,
+        false -> 0.0f32
+    };
+}
+
+public machine reset_clip(
+    dl: @mutable DisplayList
+) {
+    dl.clip = |geo|::rect_f(0.0f32, 0.0f32, |geo|::u32_to_f32(dl.width), |geo|::u32_to_f32(dl.height));
+    dl.clip_radius = 0.0f32;
+}
+
+public machine word_count(
+    dl: @DisplayList
+) -> u64 {
+    (dl.count as u64) *| INSTANCE_WORDS
+}
+
+machine pack_u16_16(
+    v: f32
+) -> u32 {
+    let clamped: f32 = |geo|::clamp_f32(v, 0.0f32, 4095.0f32);
+    let q: i32 = |geo|::f32_to_i32(clamped * 16.0f32 + 0.5f32);
+    |cv|::narrow_i32_to_u32_saturating(|geo|::clamp_i32(q, 0, 65535))
+}
+
+machine pack_i16_16(
+    v: f32
+) -> u32 {
+    let clamped: f32 = |geo|::clamp_f32(v, -2047.0f32, 2047.0f32);
+    let q: i32 = |geo|::f32_to_i32(clamped * 16.0f32);
+    let c: i32 = |geo|::clamp_i32(q, -32768, 32767);
+    (|cv|::narrow_i32_to_u32_wrapping(c)) & 0xFFFFu32
+}
+
+machine pack_opacity(
+    op: f32
+) -> u32 {
+    let c: f32 = |geo|::clamp_f32(op, 0.0f32, 1.0f32);
+    |cv|::narrow_i32_to_u32_saturating(|geo|::clamp_i32(|geo|::f32_to_i32(c * 65535.0f32 + 0.5f32), 0, 65535))
+}
+
+machine gradient_flags(
+    grad: u32
+) -> u32 {
+    transition {
+        grad == |st|::GRADIENT_VERTICAL -> FLAG_GRAD_VERT,
+        grad == |st|::GRADIENT_HORIZONTAL -> FLAG_GRAD_HORIZ,
+        grad == |st|::GRADIENT_RADIAL -> FLAG_GRAD_RADIAL,
+        _ -> 0u32
+    }
+}
+
+public machine push_raw(
+    dl: @mutable DisplayList,
+    words: @mutable [u32],
+    rect: |geo|::RectF,
+    radii: |st|::Radii,
+    border: |st|::Border,
+    shadow: |st|::Shadow,
+    fill0: u32,
+    fill1: u32,
+    u0: f32,
+    v0: f32,
+    u1: f32,
+    v1: f32,
+    kind_and_flags: u32,
+    opacity: f32,
+    tex_slot: u32
+) -> bool8 {
+    let base: u64 = (dl.count as u64) *| INSTANCE_WORDS;
+    let ok: bool8 = rect.w > 0.0f32 && rect.h > 0.0f32 && words.length >= 24u64 && base <= words.length - 24u64;
+    match ok {
+        true -> {
+            let w: @mutable [u32] = @mutable words[base..(base + 24u64)];
+            w[0] = |float|::to_bits(rect.x);
+            w[1] = |float|::to_bits(rect.y);
+            w[2] = |float|::to_bits(rect.w);
+            w[3] = |float|::to_bits(rect.h);
+            w[4] = |float|::to_bits(dl.clip.x);
+            w[5] = |float|::to_bits(dl.clip.y);
+            w[6] = |float|::to_bits(dl.clip.w);
+            w[7] = |float|::to_bits(dl.clip.h);
+            w[8] = pack_u16_16(radii.tl) | (pack_u16_16(radii.tr) *% 65536u32);
+            w[9] = pack_u16_16(radii.br) | (pack_u16_16(radii.bl) *% 65536u32);
+            w[10] = pack_u16_16(border.width) | (pack_u16_16(shadow.blur) *% 65536u32);
+            w[11] = pack_i16_16(shadow.dx) | (pack_i16_16(shadow.dy) *% 65536u32);
+            w[12] = fill0;
+            w[13] = fill1;
+            w[14] = border.rgba;
+            w[15] = shadow.rgba;
+            w[16] = |float|::to_bits(u0);
+            w[17] = |float|::to_bits(v0);
+            w[18] = |float|::to_bits(u1);
+            w[19] = |float|::to_bits(v1);
+            w[20] = kind_and_flags;
+            w[21] = pack_opacity(opacity) | ((tex_slot & 0xFFFFu32) *% 65536u32);
+            w[22] = pack_u16_16(dl.clip_radius);
+            w[23] = 0u32;
+            dl.count = dl.count +| 1u32;
+            match (kind_and_flags & 255u32) == PRIM_GLASS_BLUR {
+                true -> {
+                    dl.has_glass = true;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    ok
+}
+
+// Emits a styled SDF box (automatically emits an expanded analytic Gaussian shadow quad behind it if shadow_blur > 0,
+// and uses PRIM_GLASS_BLUR if glass_blur > 0).
+public machine push_box(
+    dl: @mutable DisplayList,
+    words: @mutable [u32],
+    rect: |geo|::RectF,
+    style: |st|::BoxStyle
+) -> bool8 {
+    let has_shadow: bool8 = style.shadow.blur > 0.25f32 && (style.shadow.rgba & 255u32) > 0u32;
+    match has_shadow {
+        true -> {
+            // Expand shadow quad by 2.5 * blur so the analytic Gaussian falloff never clips at the quad edge.
+            let pad: f32 = style.shadow.blur * 2.5f32;
+            let srect: |geo|::RectF = |geo|::rect_f(
+                rect.x + style.shadow.dx - pad,
+                rect.y + style.shadow.dy - pad,
+                rect.w + pad * 2.0f32,
+                rect.h + pad * 2.0f32
+            );
+            _ = push_raw(
+                dl,
+                words,
+                srect,
+                style.radii,
+                |st|::Border { width: 0.0f32, rgba: 0u32 },
+                style.shadow,
+                0u32,
+                0u32,
+                rect.x + style.shadow.dx,
+                rect.y + style.shadow.dy,
+                rect.w,
+                rect.h,
+                PRIM_SDF_SHADOW,
+                style.opacity,
+                0u32
+            );
+        },
+        false -> {}
+    };
+    let prim: u32 = match style.glass_blur > 0.01f32 {
+        true -> PRIM_GLASS_BLUR,
+        false -> PRIM_SDF_BOX
+    };
+    let flags: u32 = prim | gradient_flags(style.gradient);
+    push_raw(
+        dl,
+        words,
+        rect,
+        style.radii,
+        style.border,
+        |st|::Shadow { blur: 0.0f32, dx: 0.0f32, dy: 0.0f32, rgba: 0u32 },
+        style.fill_rgba,
+        style.fill_rgba_end,
+        style.glass_blur,
+        0.0f32,
+        1.0f32,
+        1.0f32,
+        flags,
+        style.opacity,
+        0u32
+    )
+}
+
+public machine push_box_i(
+    dl: @mutable DisplayList,
+    words: @mutable [u32],
+    rect: |geo|::Rect,
+    style: |st|::BoxStyle
+) -> bool8 {
+    push_box(dl, words, |geo|::to_rect_f(rect), style)
+}
+
+public machine push_atlas_glyph(
+    dl: @mutable DisplayList,
+    words: @mutable [u32],
+    rect: |geo|::RectF,
+    u0: f32,
+    v0: f32,
+    u1: f32,
+    v1: f32,
+    tint_rgba: u32,
+    opacity: f32
+) -> bool8 {
+    push_raw(
+        dl,
+        words,
+        rect,
+        |st|::radii_all(0.0f32),
+        |st|::Border { width: 0.0f32, rgba: 0u32 },
+        |st|::Shadow { blur: 0.0f32, dx: 0.0f32, dy: 0.0f32, rgba: 0u32 },
+        tint_rgba,
+        tint_rgba,
+        u0,
+        v0,
+        u1,
+        v1,
+        PRIM_ATLAS_ALPHA,
+        opacity,
+        0u32
+    )
+}
+
+public machine push_atlas_icon(
+    dl: @mutable DisplayList,
+    words: @mutable [u32],
+    rect: |geo|::RectF,
+    u0: f32,
+    v0: f32,
+    u1: f32,
+    v1: f32,
+    tint_rgba: u32,
+    opacity: f32
+) -> bool8 {
+    push_raw(
+        dl,
+        words,
+        rect,
+        |st|::radii_all(0.0f32),
+        |st|::Border { width: 0.0f32, rgba: 0u32 },
+        |st|::Shadow { blur: 0.0f32, dx: 0.0f32, dy: 0.0f32, rgba: 0u32 },
+        tint_rgba,
+        tint_rgba,
+        u0,
+        v0,
+        u1,
+        v1,
+        PRIM_ATLAS_RGBA,
+        opacity,
+        0u32
+    )
+}
+
+public machine push_ext_texture(
+    dl: @mutable DisplayList,
+    words: @mutable [u32],
+    rect: |geo|::RectF,
+    radii: |st|::Radii,
+    tex_slot: u32,
+    u0: f32,
+    v0: f32,
+    u1: f32,
+    v1: f32,
+    opacity: f32
+) -> bool8 {
+    push_raw(
+        dl,
+        words,
+        rect,
+        radii,
+        |st|::Border { width: 0.0f32, rgba: 0u32 },
+        |st|::Shadow { blur: 0.0f32, dx: 0.0f32, dy: 0.0f32, rgba: 0u32 },
+        0xFFFF_FFFFu32,
+        0xFFFF_FFFFu32,
+        u0,
+        v0,
+        u1,
+        v1,
+        PRIM_EXT_TEX,
+        opacity,
+        tex_slot
+    )
+}

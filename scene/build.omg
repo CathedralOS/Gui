@@ -1,0 +1,9 @@
+// Pure freestanding 2D visual scene description (reaches none; zero GPU, OS, or font dependencies).
+use {omega}/build/dependency.omg;
+
+machine build(
+    builder: @mutable BuildPlan
+) {
+    builder.product = BuildProduct::Package { name: "gui_scene" };
+    _ = Build::dependency(builder, |dependency|::from_source(Source::Path { location: "../core" }));
+}

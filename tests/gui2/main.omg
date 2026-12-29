@@ -1,0 +1,275 @@
+// Psi == Native regression test suite for CathedralOS/Gui 3-root architecture:
+//   core/ (geometry, layout, interaction, motion, patterns)
+//   scene/ (style, display_list, atlas)
+//   backends/software/ (atlas_fill, raster)
+use {omega}/language/core/process/process_exit.omg as exit;
+use {gui_core}/geometry.omg as geom;
+use {gui_core}/layout.omg;
+use {gui_core}/interaction.omg as inter;
+use {gui_core}/motion.omg;
+use {gui_core}/patterns.omg as pat;
+use {gui_scene}/style.omg as sty;
+use {gui_scene}/display_list.omg as dl;
+use {gui_scene}/atlas.omg;
+use {gui_backend_software}/atlas_fill.omg as af;
+use {gui_backend_software}/raster.omg;
+
+machine test_geometry(
+) -> bool8
+    terminates?
+{
+    let a: |geom|::Rect = |geom|::rect(10, 20, 100, 50);
+    let b: |geom|::Rect = |geom|::rect(60, 40, 100, 50);
+    let inter_r: |geom|::Rect = |geom|::intersect(a, b);
+    let u_r: |geom|::Rect = |geom|::cover(a, b);
+    let pad: |geom|::Rect = |geom|::inset(a, 5, 4);
+    mutable dmg: |geom|::Damage = |geom|::damage_begin(|geom|::rect(0, 0, 200, 200));
+    mutable store: [|geom|::Rect; 8];
+    |geom|::damage_add(@mutable dmg, @mutable store[..], |geom|::rect(5, 5, 10, 10));
+    |geom|::damage_add(@mutable dmg, @mutable store[..], |geom|::rect(20, 10, 10, 20));
+    let xf: |geom|::Transform2D = |geom|::translate_transform(10.0f32, 20.0f32);
+    let pt: |geom|::PointF = |geom|::apply_point(xf, |geom|::PointF { x: 3.0f32, y: 4.0f32 });
+    inter_r.x == 60 && inter_r.y == 40 && inter_r.w == 50 && inter_r.h == 30 && u_r.x == 10 && u_r.y == 20 && u_r.w == 150 && u_r.h == 70 && pad.x == 15
+        && pad.y == 24 && pad.w == 90 && pad.h == 42 && |geom|::contains (a, 10, 20) && !|geom|::contains (a, 110, 20) && dmg.count == 2u64 && dmg.combined.x == 5
+        && dmg.combined.w == 25 && dmg.combined.h == 25 && pt.x > 12.9f32 && pt.x < 13.1f32 && pt.y > 23.9f32 && pt.y < 24.1f32
+}
+
+machine test_layout(
+) -> bool8
+    terminates?
+{
+    // 1. Flat-arena Flex Row: Fixed(40) + Grow(1) + Grow(2) inside 400x40 with gap=10, pad=10.
+    mutable arena: |layout|::Arena;
+    |layout|::arena_reset(@mutable arena);
+    mutable specs: [|layout|::BoxSpec; 8];
+    mutable meas: [|geom|::Size; 8];
+    mutable out: [|geom|::Rect; 8];
+    let root_spec: |layout|::BoxSpec = |layout|::BoxSpec {
+        parent: |layout|::NO_NODE,
+        first_child: |layout|::NO_NODE,
+        next_sibling: |layout|::NO_NODE,
+        axis: |layout|::AXIS_ROW,
+        grid_cols: 1u32,
+        align: |layout|::ALIGN_CENTER,
+        justify: |layout|::JUSTIFY_START,
+        gap: 10,
+        pad: |geom|::insets_all(10),
+        width: |layout|::size_fixed(400),
+        height: |layout|::size_fixed(40)
+    };
+    let root: u32 = |layout|::arena_add(@mutable arena, @mutable specs[..], |layout|::NO_NODE, root_spec);
+    let c0: u32 = |layout|::arena_add(
+        @mutable arena,
+        @mutable specs[..],
+        root,
+        |layout|::box_spec(|layout|::AXIS_ROW, |layout|::size_fixed(60), |layout|::size_fixed(20))
+    );
+    let c1: u32 = |layout|::arena_add(
+        @mutable arena,
+        @mutable specs[..],
+        root,
+        |layout|::box_spec(|layout|::AXIS_ROW, |layout|::size_grow(1), |layout|::size_fixed(20))
+    );
+    let c2: u32 = |layout|::arena_add(
+        @mutable arena,
+        @mutable specs[..],
+        root,
+        |layout|::box_spec(|layout|::AXIS_ROW, |layout|::size_grow(2), |layout|::size_fixed(20))
+    );
+    let solved: bool8 = |layout|::solve(@arena, @specs[..], |geom|::rect(0, 0, 400, 40), @mutable meas[..], @mutable out[..]);
+    let flex_ok: bool8 = solved && root == 0u32 && c0 == 1u32 && c1 == 2u32 && c2 == 3u32 && out[1].x == 10 && out[1].w == 60 && out[2].x == 80
+        && out[2].w == 100 && out[3].x == 190 && out[3].w == 200 && out[3].x +| out[3].w == 390;
+
+    // 2. Anchored overlay auto-flip & viewport clamp.
+    let vp: |geom|::Rect = |geom|::rect(0, 0, 800, 600);
+    let anchor: |geom|::Rect = |geom|::rect(720, 540, 60, 32);
+    let ov: |geom|::Rect = |layout|::place_overlay(anchor, |geom|::Size { w: 240, h: 180 }, vp, |layout|::EDGE_BOTTOM, |layout|::ALIGN_END, 8, 12);
+    let ov_ok: bool8 = ov.y +| ov.h <= anchor.y && ov.x +| ov.w <= 788 && ov.x >= 12;
+
+    // 3. 64-bit virtual scroll rows.
+    let rows: |layout|::Rows = |layout|::visible_rows(5000000u64, 24, 24000010, 120);
+    let scroll_ok: bool8 = rows.first == 1000000u64 && rows.end == 1000006u64 && rows.y == -10;
+
+    flex_ok && ov_ok && scroll_ok
+}
+
+machine test_interaction_and_patterns(
+) -> bool8
+    terminates?
+{
+    mutable ui: |inter|::Ui;
+    mutable btn: |inter|::Slot;
+    mutable slider: |inter|::Slot;
+    mutable ov: |pat|::OverlayState = |pat|::overlay_init();
+    mutable toast: |pat|::ToastState = |pat|::toast_init();
+    let r: |geom|::Rect = |geom|::rect(100, 100, 80, 32);
+    let track: |geom|::Rect = |geom|::rect(100, 200, 200, 16);
+    let vp: |geom|::Rect = |geom|::rect(0, 0, 800, 600);
+
+    // Click btn to open overlay.
+    |inter|::begin(@mutable ui, |inter|::Input { x: 120, y: 110, down: true,.. });
+    |inter|::register(@mutable ui, @mutable btn, r, vp, |inter|::CLICK | |inter|::FOCUS);
+    |inter|::resolve(@mutable ui);
+    |inter|::begin(@mutable ui, |inter|::Input { x: 120, y: 110, down: false,.. });
+    |inter|::register(@mutable ui, @mutable btn, r, vp, |inter|::CLICK | |inter|::FOCUS);
+    |inter|::resolve(@mutable ui);
+    let resp: |inter|::Response = |inter|::response(@ui, @btn);
+    match resp.clicked {
+        true -> |pat|::overlay_toggle(@mutable ov),
+        false -> {}
+    };
+    |pat|::toast_show(@mutable toast, "Saved", 1500.0f32);
+
+    // Step overlay spring toward open, then Esc dismisses.
+    _ = |pat|::overlay_tick(@mutable ov, 16.0f32, false);
+    let opened: bool8 = ov.open && ov.progress.value > 0.0f32;
+    |inter|::begin(@mutable ui, |inter|::Input { cancel: true,.. });
+    |inter|::resolve(@mutable ui);
+    let esc_dismissed: bool8 = |pat|::overlay_check_dismiss(@mutable ov, @ui, |geom|::rect(50, 50, 200, 120), r);
+    _ = |pat|::overlay_tick(@mutable ov, 16.0f32, true);
+    let closed_ok: bool8 = esc_dismissed && !ov.open && ov.progress.value == 0.0f32;
+
+    // Step toast.
+    _ = |pat|::toast_tick(@mutable toast, 500.0f32, false);
+    let toast_alive: bool8 = |pat|::toast_visible(@toast) && toast.len == 5u64;
+    _ = |pat|::toast_tick(@mutable toast, 2000.0f32, true);
+    let toast_done: bool8 = !|pat|::toast_visible(@toast);
+
+    // Value drag pattern at midpoint of 200px track -> 50.
+    |inter|::begin(@mutable ui, |inter|::Input { x: 200, y: 208, down: true,.. });
+    |inter|::register(@mutable ui, @mutable slider, track, vp, |inter|::CLICK | |inter|::DRAG | |inter|::FOCUS);
+    |inter|::resolve(@mutable ui);
+    let drag_res: |pat|::ValueDragResult = |pat|::step_value_drag(@ui, @slider, track, 0, 0, 100, 5, true);
+
+    resp.clicked && opened && closed_ok && toast_alive && toast_done && drag_res.changed && drag_res.value == 50
+}
+
+machine step_spring_loop(
+    s: @mutable |motion|::Spring,
+    i: u32
+) -> bool8
+    terminates?
+{
+    let settled: bool8 = match i < 240u32 {
+        true -> |motion|::step_spring(s, 1.0f32, 16.0f32, false),
+        false -> false
+    };
+    transition {
+        settled -> true,
+        i < 240u32 -> step_spring_loop(s, i +| 1u32),
+        _ -> false
+    }
+}
+
+machine test_motion_settle(
+) -> bool8
+    terminates?
+{
+    mutable s: |motion|::Spring = |motion|::spring_snappy(0.0f32);
+    let settled: bool8 = step_spring_loop(@mutable s, 0u32);
+    mutable s2: |motion|::Spring = |motion|::spring_snappy(0.0f32);
+    let snap: bool8 = |motion|::step_spring(@mutable s2, 5.0f32, 16.0f32, true);
+    settled && s.value > 0.999f32 && s.value < 1.001f32 && snap && s2.value == 5.0f32
+}
+
+machine seed_stripes(
+    fb: @mutable [u8],
+    p: u64
+)
+    terminates?
+{
+    let ok: bool8 = fb.length >= 4u64 && p <= fb.length - 4u64;
+    match ok {
+        true -> {
+            let idx: u64 = p >> 2u64;
+            let x: u64 = idx % 160u64;
+            fb[p] = match (x & 8u64) != 0u64 {
+                true -> 40u8,
+                false -> 14u8
+            };
+            fb[p + 1u64] = match (x & 8u64) != 0u64 {
+                true -> 140u8,
+                false -> 22u8
+            };
+            fb[p + 2u64] = match (x & 8u64) != 0u64 {
+                true -> 190u8,
+                false -> 34u8
+            };
+            fb[p + 3u64] = 255u8;
+        },
+        false -> {}
+    };
+    transition ok && p + 4u64 <= fb.length {
+        true -> seed_stripes(fb, p + 4u64),
+        false -> {}
+    }
+}
+
+machine test_scene_and_software_raster(
+) -> bool8
+    terminates?
+{
+    mutable list: |dl|::DisplayList;
+    mutable words: [u32; 768];
+    mutable atl: |atlas|::Atlas;
+    mutable atl_px: [u8; 1048576];
+    mutable scratch: |af|::AtlasScratch;
+    |dl|::begin(@mutable list, 160u32, 120u32, 1.0f32);
+    |atlas|::init(@mutable atl, @mutable atl_px[..]);
+    let theme: |sty|::Theme = |sty|::theme_studio_dark();
+
+    // Emit frosted-glass card with shadow + vector icons.
+    let card: |sty|::BoxStyle = |sty|::glass_box(theme.glass_fill, 14.0f32, theme.glass_border, 14.0f32, 6.0f32, 0x00000088u32);
+    _ = |dl|::push_box(@mutable list, @mutable words[..], |geom|::rect_f(20.0f32, 20.0f32, 120.0f32, 80.0f32), card);
+    _ = |af|::push_icon(
+        @mutable list,
+        @mutable words[..],
+        @mutable atl,
+        @mutable atl_px[..],
+        |geom|::rect_f(32.0f32, 44.0f32, 24.0f32, 24.0f32),
+        |af|::ICON_AUDIO_ON,
+        theme.accent_border,
+        1.0f32,
+        @mutable scratch
+    );
+    _ = |af|::push_icon(
+        @mutable list,
+        @mutable words[..],
+        @mutable atl,
+        @mutable atl_px[..],
+        |geom|::rect_f(68.0f32, 44.0f32, 24.0f32, 24.0f32),
+        |af|::ICON_REWIND,
+        theme.accent_text,
+        1.0f32,
+        @mutable scratch
+    );
+
+    // Rasterize into a 160x120 RGBA buffer (seeded with bright cyan stripes so glass blur is visible).
+    mutable fb: [u8; 76800];
+    seed_stripes(@mutable fb[..], 0u64);
+    let rendered: bool8 = |raster|::render(@list, @words[..], @atl, @atl_px[..], @mutable fb[..], 160u32, 120u32);
+
+    // Verify DisplayList invariants, Atlas allocation, and non-trivial rasterized output.
+    let center_off: u64 = ((60u64 * 160u64) + 100u64) * 4u64;
+    let icon_off: u64 = ((56u64 * 160u64) + 44u64) * 4u64;
+    rendered && list.count == 4u32 && list.has_glass && atl.entry_count >= 2u32 && atl.generation > 0u32 && fb[center_off +| 3u64] == 255u8 && (fb[icon_off] != fb[center_off]
+        || fb[icon_off +| 1u64] != fb[center_off +| 1u64])
+}
+
+public machine main()
+    terminates?
+    reaches |exit|::ProcessExit
+{
+    let code: i32 = match {
+        !test_geometry() -> 10,
+        !test_layout() -> 11,
+        !test_interaction_and_patterns() -> 12,
+        !test_motion_settle() -> 13,
+        !test_scene_and_software_raster() -> 14,
+        _ -> 0
+    };
+    match code != 0 {
+        true -> |exit|::ProcessExit::exit_process(code),
+        false -> {}
+    };
+}

@@ -1,0 +1,262 @@
+// Backend-agnostic shelf-packed GPU glyph & vector-icon atlas (`reaches none`).
+// Caller owns the RGBA8 pixel buffer (default 512x512 = 1 MiB) and entry table.
+// Tracks exact dirty bounding rect + monotonic `generation` so GPU/Web backends
+// only upload when new glyphs or icons are baked on cache miss.
+use {omega}/language/core/numeric/numeric_conversion.omg as cv;
+use {gui_core}/geometry.omg as geo;
+
+public const ATLAS_W: u32 = 512u32;
+public const ATLAS_H: u32 = 512u32;
+public const ATLAS_RGBA_BYTES: u64 = 1048576u64;
+public const ATLAS_MAX_ENTRIES: u64 = 1024u64;
+public const ATLAS_HASH_SLOTS: u64 = 2048u64;
+public const ATLAS_EMPTY: u32 = 0xFFFF_FFFFu32;
+
+public data AtlasEntry [copy] {
+    key: u64;
+    x: u16;
+    y: u16;
+    w: u16;
+    h: u16;
+    bearing_x: i16;
+    bearing_y: i16;
+    advance_26_6: i32;
+    u0: f32;
+    v0: f32;
+    u1: f32;
+    v1: f32;
+}
+
+public data Atlas {
+    width: u32;
+    height: u32;
+    shelf_x: u32;
+    shelf_y: u32;
+    shelf_h: u32;
+    entry_count: u32;
+    generation: u32;
+    dirty: bool8;
+    dirty_rect: |geo|::Rect;
+    entries: [AtlasEntry; 1024];
+    hash_table: [u32; 2048];
+}
+
+public machine key_glyph(
+    glyph_id: u64,
+    px: u64
+) -> u64 {
+    (1u64 << 56u64) | ((px & 0xFFFFu64) << 32u64) | (glyph_id & 0xFFFF_FFFFu64)
+}
+
+public machine key_icon(
+    icon_id: u32,
+    px: u32
+) -> u64 {
+    (2u64 << 56u64) | (((px as u64) & 0xFFFFu64) << 32u64) | ((icon_id as u64) & 0xFFFF_FFFFu64)
+}
+
+machine clear_hash(
+    tbl: @mutable [u32],
+    i: u64
+)
+    terminates by tbl.length -| i
+{
+    let active: bool8 = i < tbl.length;
+    match active {
+        true -> {
+            tbl[i] = ATLAS_EMPTY;
+        },
+        false -> {}
+    };
+    transition active {
+        true -> clear_hash(tbl, i + 1u64),
+        false -> {}
+    }
+}
+
+machine clear_pixels(
+    buf: @mutable [u8],
+    i: u64
+)
+    terminates by buf.length -| i
+{
+    let active: bool8 = i < buf.length;
+    match active {
+        true -> {
+            buf[i] = 0u8;
+        },
+        false -> {}
+    };
+    transition active {
+        true -> clear_pixels(buf, i + 1u64),
+        false -> {}
+    }
+}
+
+public machine init(
+    atlas: @mutable Atlas,
+    pixels: @mutable [u8]
+) {
+    atlas.width = ATLAS_W;
+    atlas.height = ATLAS_H;
+    atlas.shelf_x = 1u32;
+    atlas.shelf_y = 1u32;
+    atlas.shelf_h = 0u32;
+    atlas.entry_count = 0u32;
+    atlas.generation = atlas.generation +% 1u32;
+    atlas.dirty = true;
+    atlas.dirty_rect = |geo|::rect(0, 0, ATLAS_W as i32, ATLAS_H as i32);
+    clear_hash(@mutable atlas.hash_table[..], 0u64);
+    clear_pixels(pixels, 0u64);
+}
+
+machine hash_key(
+    key: u64
+) -> u64 {
+    let h0: u64 = key ^ (key >> 33u64);
+    let h1: u64 = h0 *% 0xFF51_AFD7_ED55_8CCDu64;
+    (h1 ^ (h1 >> 33u64)) & (ATLAS_HASH_SLOTS - 1u64)
+}
+
+machine probe_lookup(
+    atlas: @Atlas,
+    key: u64,
+    slot: u64,
+    steps: u64
+) -> u32
+    terminates by steps
+{
+    let valid: bool8 = steps > 0u64 && slot < ATLAS_HASH_SLOTS;
+    let idx: u32 = match valid {
+        true -> atlas.hash_table[slot],
+        false -> ATLAS_EMPTY
+    };
+    let found: bool8 = valid && idx != ATLAS_EMPTY && (idx as u64) < ATLAS_MAX_ENTRIES && atlas.entries[idx as u64].key == key;
+    transition {
+        !valid -> ATLAS_EMPTY,
+        idx == ATLAS_EMPTY -> ATLAS_EMPTY,
+        found -> idx,
+        _ -> probe_lookup(atlas, key, (slot + 1u64) & (ATLAS_HASH_SLOTS - 1u64), steps - 1u64)
+    }
+}
+
+public machine lookup(
+    atlas: @Atlas,
+    key: u64
+) -> u32 {
+    probe_lookup(atlas, key, hash_key(key), 64u64)
+}
+
+machine probe_insert(
+    atlas: @mutable Atlas,
+    key: u64,
+    entry_idx: u32,
+    slot: u64,
+    steps: u64
+) -> bool8
+    terminates by steps
+{
+    let valid: bool8 = steps > 0u64 && slot < ATLAS_HASH_SLOTS;
+    let cur: u32 = match valid {
+        true -> atlas.hash_table[slot],
+        false -> 0u32
+    };
+    let can_put: bool8 = valid && (cur == ATLAS_EMPTY || ((cur as u64) < ATLAS_MAX_ENTRIES && atlas.entries[cur as u64].key == key));
+    match can_put {
+        true -> {
+            atlas.hash_table[slot] = entry_idx;
+        },
+        false -> {}
+    };
+    transition {
+        !valid -> false,
+        can_put -> true,
+        _ -> probe_insert(atlas, key, entry_idx, (slot + 1u64) & (ATLAS_HASH_SLOTS - 1u64), steps - 1u64)
+    }
+}
+
+// Allocates a `w x h` slot with 1px gutter padding on all sides (prevents bilinear bleed).
+// Returns entry index in `atlas.entries`, or `ATLAS_EMPTY` if full.
+public machine allocate(
+    atlas: @mutable Atlas,
+    key: u64,
+    w: u32,
+    h: u32,
+    bearing_x: i32,
+    bearing_y: i32,
+    advance_26_6: i32
+) -> u32 {
+    let existing: u32 = lookup(@$atlas, key);
+    let out: u32 = match {
+        existing != ATLAS_EMPTY -> existing,
+        (atlas.entry_count as u64) >= ATLAS_MAX_ENTRIES || w == 0u32 || h == 0u32 || w +| 2u32 > atlas.width || h +| 2u32 > atlas.height -> ATLAS_EMPTY,
+        _ -> {
+            let need_new_shelf: bool8 = atlas.shelf_x +| w +| 1u32 > atlas.width;
+            let px: u32 = match need_new_shelf {
+                true -> 1u32,
+                false -> atlas.shelf_x
+            };
+            let py: u32 = match need_new_shelf {
+                true -> atlas.shelf_y +| atlas.shelf_h +| 1u32,
+                false -> atlas.shelf_y
+            };
+            match py +| h +| 1u32 > atlas.height {
+                true -> ATLAS_EMPTY,
+                false -> {
+                    let idx: u32 = atlas.entry_count;
+                    let inv_w: f32 = 1.0f32 / |geo|::u32_to_f32(atlas.width);
+                    let inv_h: f32 = 1.0f32 / |geo|::u32_to_f32(atlas.height);
+                    let bx: i32 = |geo|::clamp_i32(bearing_x, -32768, 32767);
+                    let by: i32 = |geo|::clamp_i32(bearing_y, -32768, 32767);
+                    atlas.entries[idx as u64] = AtlasEntry {
+                        key: key,
+                        x: |cv|::narrow_u32_to_u16_saturating(px),
+                        y: |cv|::narrow_u32_to_u16_saturating(py),
+                        w: |cv|::narrow_u32_to_u16_saturating(w),
+                        h: |cv|::narrow_u32_to_u16_saturating(h),
+                        bearing_x: |cv|::narrow_i32_to_i16_saturating(bx),
+                        bearing_y: |cv|::narrow_i32_to_i16_saturating(by),
+                        advance_26_6: advance_26_6,
+                        u0: |geo|::u32_to_f32(px) * inv_w,
+                        v0: |geo|::u32_to_f32(py) * inv_h,
+                        u1: |geo|::u32_to_f32(px +| w) * inv_w,
+                        v1: |geo|::u32_to_f32(py +| h) * inv_h
+                    };
+                    _ = probe_insert(atlas, key, idx, hash_key(key), 64u64);
+                    atlas.entry_count = idx +| 1u32;
+                    atlas.shelf_x = px +| w +| 1u32;
+                    atlas.shelf_y = py;
+                    atlas.shelf_h = match need_new_shelf {
+                        true -> h,
+                        false ->
+                            match h > atlas.shelf_h {
+                                true -> h,
+                                false -> atlas.shelf_h
+                            }
+                    };
+                    let rect: |geo|::Rect = |geo|::rect(
+                        |cv|::narrow_u32_to_i32_saturating(px),
+                        |cv|::narrow_u32_to_i32_saturating(py),
+                        |cv|::narrow_u32_to_i32_saturating(w),
+                        |cv|::narrow_u32_to_i32_saturating(h)
+                    );
+                    atlas.dirty_rect = match atlas.dirty {
+                        true -> |geo|::cover(atlas.dirty_rect, rect),
+                        false -> rect
+                    };
+                    atlas.dirty = true;
+                    atlas.generation = atlas.generation +% 1u32;
+                    idx
+                }
+            }
+        }
+    };
+    out
+}
+
+public machine clear_dirty(
+    atlas: @mutable Atlas
+) {
+    atlas.dirty = false;
+    atlas.dirty_rect = |geo|::Rect { .. };
+}
