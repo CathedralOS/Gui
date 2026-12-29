@@ -448,7 +448,7 @@
     }
     window.addEventListener('keydown', function (e) {
       unlockAudio();
-      const kc = e.keyCode || e.which || 0;
+      const kc = e.keyCode || e.which || (e.key === 'Escape' ? 27 : (e.key === 'Tab' ? 9 : 0));
       if (kc === 32 || (kc >= 37 && kc <= 40) || kc === 8 || kc === 9 || kc === 116 || kc === 120) e.preventDefault();
       if (typeof app.key === 'function') app.key(state, kc, e.repeat ? 1 : 0);
       if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key && e.key.length === 1 && typeof app.key_char === 'function') {
@@ -457,7 +457,7 @@
       }
     });
     window.addEventListener('keyup', function (e) {
-      const kc = e.keyCode || e.which || 0;
+      const kc = e.keyCode || e.which || (e.key === 'Escape' ? 27 : (e.key === 'Tab' ? 9 : 0));
       if (typeof app.key_up === 'function') app.key_up(state, kc);
     });
     function syncRouteHash() {
@@ -557,6 +557,18 @@
         app.load_save_ram(state, n);
       }
     }
+    function keymapStorageKey() {
+      const pid = typeof app.keymap_preset_id === 'function' ? Number(app.keymap_preset_id(state)) : 0;
+      return 'keymap:v1:' + pid + ':' + (location.pathname || 'studio');
+    }
+    async function restoreKeymapFromIdb() {
+      if (typeof app.keymap_buf_ptr !== 'function' || typeof app.load_keymap !== 'function') return;
+      const b = await idbGet(keymapStorageKey());
+      if (b && b.length === 64) {
+        new Uint8Array(app.memory.buffer, Number(app.keymap_buf_ptr(state)), 64).set(b);
+        app.load_keymap(state, 64);
+      }
+    }
 
     // --- Web Audio Syscall Pump ---
     let audioCtx = null, audioNode = null;
@@ -651,8 +663,19 @@
       }
     }
 
-    // --- Gamepad + Rumble Bridge ---
+    // --- Gamepad + Analog Axes + Rumble Bridge ---
     let lastRumble = 0;
+    function quantAxisI8(v) {
+      const n = Number(v) || 0;
+      if (Math.abs(n) < 0.12) return 0;
+      const s = (Math.abs(n) - 0.12) / 0.88;
+      return Math.max(-127, Math.min(127, Math.round(Math.sign(n) * Math.min(1, s) * 127)));
+    }
+    function quantTrigU8(btn) {
+      if (!btn) return 0;
+      const v = typeof btn.value === 'number' ? btn.value : (btn.pressed ? 1 : 0);
+      return v < 0.05 ? 0 : Math.max(0, Math.min(255, Math.round(v * 255)));
+    }
     function pollGamepad() {
       if (typeof navigator.getGamepads !== 'function') return;
       const pads = navigator.getGamepads();
@@ -660,23 +683,36 @@
       for (let i = 0; i < pads.length; i++) { if (pads[i] && pads[i].connected) { pad = pads[i]; break; } }
       if (typeof app.set_gamepad_connected === 'function') app.set_gamepad_connected(state, pad ? 1 : 0);
       if (!pad) {
+        if (typeof app.set_gamepad_raw === 'function') app.set_gamepad_raw(state, 0, 0, 0, 0, 0, 0, 0, 0);
         if (typeof app.set_gamepad_mask === 'function') app.set_gamepad_mask(state, 0);
         return;
       }
-      const b = pad.buttons;
+      const b = pad.buttons || [];
       const ax = pad.axes || [];
-      let m = 0;
-      if (b[0] && b[0].pressed) m |= 1;    // A
-      if (b[1] && b[1].pressed) m |= 2;    // B
-      if (b[8] && b[8].pressed) m |= 4;    // Select
-      if (b[9] && b[9].pressed) m |= 8;    // Start
-      if ((b[15] && b[15].pressed) || ax[0] > 0.4) m |= 16;  // Right
-      if ((b[14] && b[14].pressed) || ax[0] < -0.4) m |= 32; // Left
-      if ((b[12] && b[12].pressed) || ax[1] < -0.4) m |= 64; // Up
-      if ((b[13] && b[13].pressed) || ax[1] > 0.4) m |= 128; // Down
-      if (b[5] && b[5].pressed) m |= 256;  // R
-      if (b[4] && b[4].pressed) m |= 512;  // L
-      if (typeof app.set_gamepad_mask === 'function') app.set_gamepad_mask(state, m);
+      let rawButtons = 0;
+      const bCount = Math.min(17, b.length);
+      for (let i = 0; i < bCount; i++) {
+        if (b[i] && (b[i].pressed || b[i].value > 0.5)) rawButtons |= (1 << i);
+      }
+      const lx = quantAxisI8(ax[0]), ly = quantAxisI8(ax[1]);
+      const rx = quantAxisI8(ax[2]), ry = quantAxisI8(ax[3]);
+      const lt = quantTrigU8(b[6]), rt = quantTrigU8(b[7]);
+      if (typeof app.set_gamepad_raw === 'function') {
+        app.set_gamepad_raw(state, 1, rawButtons, lx, ly, rx, ry, lt, rt);
+      } else if (typeof app.set_gamepad_mask === 'function') {
+        let m = 0;
+        if (b[0] && b[0].pressed) m |= 1;
+        if (b[1] && b[1].pressed) m |= 2;
+        if (b[8] && b[8].pressed) m |= 4;
+        if (b[9] && b[9].pressed) m |= 8;
+        if ((b[15] && b[15].pressed) || ax[0] > 0.4) m |= 16;
+        if ((b[14] && b[14].pressed) || ax[0] < -0.4) m |= 32;
+        if ((b[12] && b[12].pressed) || ax[1] < -0.4) m |= 64;
+        if ((b[13] && b[13].pressed) || ax[1] > 0.4) m |= 128;
+        if (b[5] && b[5].pressed) m |= 256;
+        if (b[4] && b[4].pressed) m |= 512;
+        app.set_gamepad_mask(state, m);
+      }
       if (typeof app.get_rumble_active === 'function' && pad.vibrationActuator && pad.vibrationActuator.playEffect) {
         const rum = Number(app.get_rumble_active(state));
         if (rum && !lastRumble) {
@@ -772,6 +808,10 @@
         else if (act === 15) {
           window.open('https://github.com/CathedralOS/Omega', '_blank', 'noopener,noreferrer');
         }
+        else if (act === 16 && typeof app.keymap_buf_ptr === 'function') {
+          const blob = new Uint8Array(app.memory.buffer, Number(app.keymap_buf_ptr(state)), 64).slice();
+          idbPut(keymapStorageKey(), blob);
+        }
       }
     }
 
@@ -784,6 +824,7 @@
     };
     restoreBiosFromIdb();
     restoreSramFromIdb();
+    restoreKeymapFromIdb();
 
     const reducedMotionMq = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
     let lastTs = performance.now();
