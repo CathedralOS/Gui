@@ -12,11 +12,11 @@
 <script id="module" type="application/wasm">
 </script>
 <script id="default-bios" type="application/octet-stream"></script>
+<!--SHADERS-->
 <script>
-// CathedralOS/Gui Zero-DOM Wasm Bootloader.
-// Zero HTML controls, zero CSS HUDs, zero UI layout/state in JS.
-// Every pixel of UI is emitted by pure-Omega `Gui` (`GUI2` DisplayList + Atlas)
-// and rendered via WebGPU -> WebGL 2 -> Software 2D canvas.
+// CathedralOS/Gui Thin Browser-Syscall Bootloader.
+// Zero HTML controls, zero CSS HUDs, zero audio DSP, zero frame-pacing/turbo math,
+// zero CUE/media parsing, and zero console-specific GPU code in JS.
 <!--GUI2_JS-->
 <!--SCENE3D_JS-->
 
@@ -26,6 +26,8 @@
   const canvas = document.getElementById('c');
   const fileInput = document.getElementById('f');
   const WEBGPU_TIMEOUT_MS = 2000;
+  const textDec = new TextDecoder();
+  const textEnc = new TextEncoder();
 
   function withTimeout(promise, ms, label) {
     let timer = null;
@@ -45,7 +47,77 @@
     return out;
   }
 
-  // --- WebGPU Host (Optional 3D Scene -> Offscreen -> Dual-Kawase -> GUI2) ---
+  // --- Generic Data-Driven WebGPU Level 2 Compute Executor (zero console-specific branches) ---
+  function createGenericL2Runner(device, app, state, mem, scene3d) {
+    if (typeof app.l2_spec_ptr !== 'function' || typeof app.l2_prepare_frame !== 'function' ||
+        typeof app.l2_frame_ptr !== 'function' || typeof app.l2_wgsl_ptr !== 'function' ||
+        typeof app.l2_wgsl_len !== 'function') return null;
+    const specPtr = Number(app.l2_spec_ptr(state));
+    const wPtr = Number(app.l2_wgsl_ptr(state));
+    const wLen = Number(app.l2_wgsl_len(state));
+    if (!specPtr || !wPtr || !wLen) return null;
+    const spec = new Uint32Array(mem, specPtr, 52);
+    if (spec[0] !== 0x4c325350) return null;
+    const bufCount = Math.min(8, spec[1]), passCount = Math.min(4, spec[2]), outBufIdx = spec[3];
+    const wgslSrc = textDec.decode(new Uint8Array(mem, wPtr, wLen));
+    const cMod = device.createShaderModule({ code: wgslSrc });
+    const bglEntries = [], bufs = [], bgEntries = [];
+    const bindTypes = ['storage', 'read-only-storage', 'uniform'];
+    for (let i = 0; i < bufCount; i++) {
+      const sz = spec[4 + i * 2], bt = spec[5 + i * 2];
+      bglEntries.push({ binding: i, visibility: GPUShaderStage.COMPUTE, buffer: { type: bindTypes[bt] || 'storage' } });
+      const usage = (bt === 2 ? GPUBufferUsage.UNIFORM : GPUBufferUsage.STORAGE) | GPUBufferUsage.COPY_DST;
+      const b = device.createBuffer({ size: Math.max(16, sz), usage: usage });
+      bufs.push(b);
+      bgEntries.push({ binding: i, resource: { buffer: b } });
+    }
+    const cBgl = device.createBindGroupLayout({ entries: bglEntries });
+    const cLayout = device.createPipelineLayout({ bindGroupLayouts: [cBgl] });
+    const cBg = device.createBindGroup({ layout: cBgl, entries: bgEntries });
+    const psos = [];
+    for (let p = 0; p < passCount; p++) {
+      const rawName = new Uint8Array(mem, specPtr + (20 + p * 8) * 4, 32);
+      let z = rawName.indexOf(0);
+      if (z < 0) z = 32;
+      const entryPoint = textDec.decode(rawName.subarray(0, z));
+      psos.push(device.createComputePipeline({ layout: cLayout, compute: { module: cMod, entryPoint: entryPoint } }));
+    }
+    return {
+      destroy: function () { bufs.forEach(function (b) { try { b.destroy(); } catch (_) {} }); },
+      run: function (enc, app2, state2, mem2) {
+        const active = Number(app2.l2_prepare_frame(state2));
+        if (!active) {
+          if (scene3d && scene3d.setScreenRgbaBuffer) scene3d.setScreenRgbaBuffer(null, 0, 0);
+          return;
+        }
+        const plan = new Uint32Array(mem2, Number(app2.l2_frame_ptr(state2)), 56);
+        const upCount = Math.min(8, plan[1]), dispCount = Math.min(4, plan[2]);
+        for (let u = 0; u < upCount; u++) {
+          const bIdx = plan[8 + u * 4], dstOff = plan[9 + u * 4], srcPtr = plan[10 + u * 4], len = plan[11 + u * 4];
+          if (bIdx < bufs.length && len > 0) {
+            device.queue.writeBuffer(bufs[bIdx], dstOff, new Uint8Array(mem2, srcPtr, len));
+          }
+        }
+        if (dispCount > 0) {
+          const cp = enc.beginComputePass();
+          cp.setBindGroup(0, cBg);
+          for (let d = 0; d < dispCount; d++) {
+            const pIdx = plan[40 + d * 4], gx = plan[41 + d * 4], gy = plan[42 + d * 4], gz = plan[43 + d * 4];
+            if (pIdx < psos.length && gx > 0 && gy > 0 && gz > 0) {
+              cp.setPipeline(psos[pIdx]);
+              cp.dispatchWorkgroups(gx, gy, gz);
+            }
+          }
+          cp.end();
+        }
+        if (scene3d && scene3d.setScreenRgbaBuffer && outBufIdx < bufs.length) {
+          scene3d.setScreenRgbaBuffer(bufs[outBufIdx], plan[3], plan[4]);
+        }
+      }
+    };
+  }
+
+  // --- WebGPU Host ---
   async function initWebGPUHost(cvs, onLost) {
     if (!navigator.gpu) return null;
     let device = null, ctx = null, sceneTex = null, bgTex = null, bgW = 1, bgH = 1;
@@ -53,18 +125,13 @@
     let disposed = false, failed = false, firstFrameChecked = false;
     function cleanup() {
       disposed = true;
-      if (l2Runner && l2Runner.destroy) try { l2Runner.destroy(); } catch (_) {}
-      if (scene3d && scene3d.destroy) try { scene3d.destroy(); } catch (_) {}
-      if (gui2 && gui2.destroy) try { gui2.destroy(); } catch (_) {}
-      if (sceneTex) try { sceneTex.destroy(); } catch (_) {}
-      if (bgTex) try { bgTex.destroy(); } catch (_) {}
+      [l2Runner, scene3d, gui2, sceneTex, bgTex].forEach(function (r) { if (r && r.destroy) try { r.destroy(); } catch (_) {} });
       if (ctx) try { ctx.unconfigure(); } catch (_) {}
       if (device) try { device.destroy(); } catch (_) {}
     }
     function triggerLost(reason) {
       if (failed || disposed) return;
-      failed = true;
-      cleanup();
+      failed = true; cleanup();
       if (onLost) onLost(reason);
     }
     try {
@@ -76,218 +143,16 @@
       const format = navigator.gpu.getPreferredCanvasFormat();
       ctx.configure({ device: device, format: format, alphaMode: 'opaque' });
       gui2 = createWebGPUGui2(device, format);
-      if (typeof createScene3DWebGPU === 'function') {
-        scene3d = createScene3DWebGPU(device, format);
-      }
-      bgTex = device.createTexture({
-        size: [1, 1], format: 'rgba8unorm',
-        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST
-      });
+      if (typeof createScene3DWebGPU === 'function') scene3d = createScene3DWebGPU(device, format);
+      bgTex = device.createTexture({ size: [1, 1], format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
       device.queue.writeTexture({ texture: bgTex }, new Uint8Array([13, 16, 22, 255]), { bytesPerRow: 4, rowsPerImage: 1 }, { width: 1, height: 1 });
       device.lost.then(function (info) { triggerLost(info && info.message ? info.message : 'device lost'); });
-      device.addEventListener('uncapturederror', function (ev) {
-        triggerLost(ev.error && ev.error.message ? ev.error.message : String(ev));
-      });
-      function ensureL2Runner(app, state, mem) {
-        if (l2Runner || l2Failed) return l2Runner;
-        if (typeof app.l2_kind !== 'function' || typeof app.l2_wgsl_ptr !== 'function' || typeof app.l2_wgsl_len !== 'function') return null;
-        const kind = Number(app.l2_kind(state));
-        const wPtr = Number(app.l2_wgsl_ptr());
-        const wLen = Number(app.l2_wgsl_len());
-        if (!kind || !wPtr || !wLen) return null;
-        try {
-          const wgslSrc = new TextDecoder().decode(new Uint8Array(mem, wPtr, wLen));
-          const cMod = device.createShaderModule({ code: wgslSrc });
-          if (kind === 1) {
-            const cBgl = device.createBindGroupLayout({
-              entries: [
-                { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
-                { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
-                { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
-                { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } }
-              ]
-            });
-            const cLayout = device.createPipelineLayout({ bindGroupLayouts: [cBgl] });
-            const scanPso = device.createComputePipeline({ layout: cLayout, compute: { module: cMod, entryPoint: 'ps1_vram_scanout' } });
-            const hdPso = device.createComputePipeline({ layout: cLayout, compute: { module: cMod, entryPoint: 'ps1_hd_overlay_exec' } });
-            const vramBuf = device.createBuffer({ size: 1048576, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-            const cmdsBuf = device.createBuffer({ size: 262144, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-            const rgbaBuf = device.createBuffer({ size: 1280 * 960 * 4, usage: GPUBufferUsage.STORAGE });
-            const paramsBuf = device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-            const cBg = device.createBindGroup({
-              layout: cBgl,
-              entries: [
-                { binding: 0, resource: { buffer: vramBuf } },
-                { binding: 1, resource: { buffer: rgbaBuf } },
-                { binding: 2, resource: { buffer: paramsBuf } },
-                { binding: 3, resource: { buffer: cmdsBuf } }
-              ]
-            });
-            const pWords = new Uint32Array(8);
-            l2Runner = {
-              destroy: function () {
-                try { vramBuf.destroy(); } catch (_) {}
-                try { cmdsBuf.destroy(); } catch (_) {}
-                try { rgbaBuf.destroy(); } catch (_) {}
-                try { paramsBuf.destroy(); } catch (_) {}
-              },
-              run: function (enc, app, state, mem) {
-                const scale = Number(app.l2_scale(state));
-                const live = typeof app.l2_ready === 'function' ? Number(app.l2_ready(state)) : 1;
-                if (!live) {
-                  if (typeof app.set_l2_active === 'function') app.set_l2_active(state, 0);
-                  if (scene3d && scene3d.setScreenRgbaBuffer) scene3d.setScreenRgbaBuffer(null, 0, 0);
-                  return;
-                }
-                if (typeof app.set_l2_active === 'function') app.set_l2_active(state, 1);
-                const dx = Number(app.l2_disp_x(state));
-                const dy = Number(app.l2_disp_y(state));
-                const dw = Math.max(1, Number(app.l2_disp_w(state)));
-                const dh = Math.max(1, Number(app.l2_disp_h(state)));
-                const mode24 = Number(app.l2_mode24(state));
-                const pgxpOn = typeof app.l2_pgxp === 'function' ? Number(app.l2_pgxp(state)) : 0;
-                const cmdWords = Number(app.l2_cmd_words(state));
-                const reqScale = scale <= 0 ? 1 : scale;
-                const maxScale = (dw > 368 || dh > 240) ? Math.min(2, reqScale) : Math.min(4, reqScale);
-                const effScale = Math.max(1, maxScale);
-                const outW = Math.min(1280, dw * effScale);
-                const outH = Math.min(960, dh * effScale);
-                const realScale = Math.max(1, Math.min(effScale, Math.floor(1280 / dw), Math.floor(960 / dh)));
-                const finW = dw * realScale, finH = dh * realScale;
-                device.queue.writeBuffer(vramBuf, 0, new Uint8Array(mem, Number(app.l2_vram_ptr(state)), 1048576));
-                if (scale > 1 && realScale > 1 && mode24 === 0 && cmdWords > 0) {
-                  device.queue.writeBuffer(cmdsBuf, 0, new Uint32Array(mem, Number(app.l2_cmd_ptr(state)), Math.min(cmdWords, 65536)));
-                }
-                pWords[0] = dx; pWords[1] = dy; pWords[2] = dw; pWords[3] = dh;
-                pWords[4] = realScale; pWords[5] = mode24; pWords[6] = cmdWords; pWords[7] = pgxpOn;
-                device.queue.writeBuffer(paramsBuf, 0, pWords);
-                const cp = enc.beginComputePass();
-                cp.setPipeline(scanPso);
-                cp.setBindGroup(0, cBg);
-                cp.dispatchWorkgroups(Math.ceil(finW / 16), Math.ceil(finH / 16));
-                if (scale > 1 && realScale > 1 && mode24 === 0 && cmdWords > 0) {
-                  cp.setPipeline(hdPso);
-                  cp.setBindGroup(0, cBg);
-                  cp.dispatchWorkgroups(Math.ceil(finW / 16), Math.ceil(finH / 16));
-                }
-                cp.end();
-                if (scene3d && scene3d.setScreenRgbaBuffer) scene3d.setScreenRgbaBuffer(rgbaBuf, finW, finH);
-              }
-            };
-          } else if (kind === 2) {
-            const cBgl = device.createBindGroupLayout({
-              entries: [
-                { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
-                { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
-                { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
-                { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
-                { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
-                { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
-                { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } }
-              ]
-            });
-            const cLayout = device.createPipelineLayout({ bindGroupLayouts: [cBgl] });
-            const rdpPso = device.createComputePipeline({ layout: cLayout, compute: { module: cMod, entryPoint: 'n64_rdp_silicon_exec' } });
-            const viPso = device.createComputePipeline({ layout: cLayout, compute: { module: cMod, entryPoint: 'n64_vi_scanout' } });
-            const rdramBuf = device.createBuffer({ size: 8388608, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-            const hiddenBuf = device.createBuffer({ size: 1048576, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-            const cmdsBuf = device.createBuffer({ size: 262144, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-            const paramsBuf = device.createBuffer({ size: 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-            const stateBuf = device.createBuffer({ size: 9216, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-            const hdOutBuf = device.createBuffer({ size: 1280 * 960 * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-            const hdZBuf = device.createBuffer({ size: 1280 * 960 * 4, usage: GPUBufferUsage.STORAGE });
-            const cBg = device.createBindGroup({
-              layout: cBgl,
-              entries: [
-                { binding: 0, resource: { buffer: rdramBuf } },
-                { binding: 1, resource: { buffer: hiddenBuf } },
-                { binding: 2, resource: { buffer: cmdsBuf } },
-                { binding: 3, resource: { buffer: paramsBuf } },
-                { binding: 4, resource: { buffer: stateBuf } },
-                { binding: 5, resource: { buffer: hdOutBuf } },
-                { binding: 6, resource: { buffer: hdZBuf } }
-              ]
-            });
-            let stateFlip = 0, lastScale = 0;
-            l2Runner = {
-              destroy: function () {
-                try { rdramBuf.destroy(); } catch (_) {}
-                try { hiddenBuf.destroy(); } catch (_) {}
-                try { cmdsBuf.destroy(); } catch (_) {}
-                try { paramsBuf.destroy(); } catch (_) {}
-                try { stateBuf.destroy(); } catch (_) {}
-                try { hdOutBuf.destroy(); } catch (_) {}
-                try { hdZBuf.destroy(); } catch (_) {}
-              },
-              run: function (enc, app, state, mem) {
-                const scale = Number(app.l2_scale(state));
-                const live = typeof app.l2_ready === 'function' ? Number(app.l2_ready(state)) : 1;
-                if (scale <= 0 || !live) {
-                  if (typeof app.set_l2_active === 'function') app.set_l2_active(state, 0);
-                  if (scene3d && scene3d.setScreenRgbaBuffer) scene3d.setScreenRgbaBuffer(null, 0, 0);
-                  lastScale = 0;
-                  return;
-                }
-                if (typeof app.set_l2_active === 'function') app.set_l2_active(state, 1);
-                const effScale = (scale === 4 || scale === 2) ? scale : 1;
-                const cmdWords = Number(app.l2_cmd_words(state));
-                const rdramU8 = new Uint8Array(mem, Number(app.l2_rdram_ptr(state)), 8388608);
-                const hiddenU8 = new Uint8Array(mem, Number(app.l2_hidden_ptr(state)), 1048576);
-                device.queue.writeBuffer(rdramBuf, 0, rdramU8);
-                device.queue.writeBuffer(hiddenBuf, 0, hiddenU8);
-                if (effScale !== lastScale) {
-                  if (typeof app.l2_pack_state === 'function') app.l2_pack_state(state);
-                  const stU32 = new Uint32Array(mem, Number(app.l2_state_ptr(state)), 1152);
-                  device.queue.writeBuffer(stateBuf, 0, stU32);
-                  device.queue.writeBuffer(stateBuf, 4608, stU32);
-                  stateFlip = 0;
-                  lastScale = effScale;
-                }
-                const vp = new Uint32Array(mem, Number(app.l2_params_ptr(state)), 16);
-                const p = new Uint32Array(vp);
-                if (effScale > 1 && cmdWords > 0) {
-                  device.queue.writeBuffer(cmdsBuf, 0, new Uint32Array(mem, Number(app.l2_cmd_ptr(state)), Math.min(cmdWords, 65536)));
-                  p[0] = cmdWords;
-                  p[1] = 8388608;
-                  p[2] = effScale;
-                  p[3] = 320; p[4] = 240;
-                  p[5] = ((p[5] & ~16) | (stateFlip ? 16 : 0)) | 2;
-                  stateFlip ^= 1;
-                  p[14] = 320 * effScale; p[15] = 240 * effScale;
-                  device.queue.writeBuffer(paramsBuf, 0, p);
-                  const cp = enc.beginComputePass();
-                  cp.setPipeline(rdpPso);
-                  cp.setBindGroup(0, cBg);
-                  cp.dispatchWorkgroups(4, 4, 1);
-                  cp.end();
-                  if (scene3d && scene3d.setScreenRgbaBuffer) scene3d.setScreenRgbaBuffer(hdOutBuf, 320 * effScale, 240 * effScale);
-                } else {
-                  p[14] = 320; p[15] = 240;
-                  device.queue.writeBuffer(paramsBuf, 0, p);
-                  const cp = enc.beginComputePass();
-                  cp.setPipeline(viPso);
-                  cp.setBindGroup(0, cBg);
-                  cp.dispatchWorkgroups(Math.ceil(320 / 16), Math.ceil(240 / 16));
-                  cp.end();
-                  if (scene3d && scene3d.setScreenRgbaBuffer) scene3d.setScreenRgbaBuffer(hdOutBuf, 320, 240);
-                }
-              }
-            };
-          }
-        } catch (err) {
-          console.warn('L2 compute silicon disabled:', err);
-          l2Failed = true;
-        }
-        return l2Runner;
-      }
+      device.addEventListener('uncapturederror', function (ev) { triggerLost(ev.error && ev.error.message ? ev.error.message : String(ev)); });
       function ensureTargets(pW, pH) {
         if (pW === rtW && pH === rtH && sceneTex) return;
         rtW = Math.max(1, pW); rtH = Math.max(1, pH);
         if (sceneTex) sceneTex.destroy();
-        sceneTex = device.createTexture({
-          size: [rtW, rtH], format: format,
-          usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING
-        });
+        sceneTex = device.createTexture({ size: [rtW, rtH], format: format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
         if (scene3d && scene3d.resize) scene3d.resize(rtW, rtH);
       }
       return {
@@ -306,59 +171,35 @@
             const pW = swapTex.width, pH = swapTex.height;
             ensureTargets(pW, pH);
             const mem = app.memory.buffer;
-            let hasSceneBg = false;
-            let sceneSrc = sceneTex;
+            let hasSceneBg = false, sceneSrc = sceneTex;
             const hasMesh = scene3d && typeof app.mesh_uniforms_ptr === 'function';
             const enc = device.createCommandEncoder();
             if (hasMesh && scene3d.isActive(app, state, mem)) {
-              const l2 = ensureL2Runner(app, state, mem);
-              if (l2) l2.run(enc, app, state, mem);
+              if (!l2Runner && !l2Failed) {
+                try { l2Runner = createGenericL2Runner(device, app, state, mem, scene3d); }
+                catch (err) { console.warn('L2 compute disabled:', err); l2Failed = true; }
+              }
+              if (l2Runner) l2Runner.run(enc, app, state, mem);
               scene3d.renderTo(enc, sceneTex, app, state, mem, dirtyMask, pW, pH);
               hasSceneBg = true;
             } else if (pixelsPtr > 0 && logicalW > 0 && logicalH > 0 && ((dirtyMask & 1) !== 0 || bgW !== logicalW || bgH !== logicalH)) {
               if (logicalW !== bgW || logicalH !== bgH) {
-                bgTex.destroy();
-                bgW = logicalW; bgH = logicalH;
-                bgTex = device.createTexture({
-                  size: [bgW, bgH], format: 'rgba8unorm',
-                  usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST
-                });
+                bgTex.destroy(); bgW = logicalW; bgH = logicalH;
+                bgTex = device.createTexture({ size: [bgW, bgH], format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
               }
-              device.queue.writeTexture(
-                { texture: bgTex },
-                new Uint8Array(mem, pixelsPtr, bgW * bgH * 4),
-                { bytesPerRow: bgW * 4, rowsPerImage: bgH },
-                { width: bgW, height: bgH }
-              );
-              sceneSrc = bgTex;
-              hasSceneBg = true;
+              device.queue.writeTexture({ texture: bgTex }, new Uint8Array(mem, pixelsPtr, bgW * bgH * 4), { bytesPerRow: bgW * 4, rowsPerImage: bgH }, { width: bgW, height: bgH });
+              sceneSrc = bgTex; hasSceneBg = true;
             } else if (bgW > 1 && bgH > 1) {
-              sceneSrc = bgTex;
-              hasSceneBg = true;
+              sceneSrc = bgTex; hasSceneBg = true;
             }
             const gCount = typeof app.gui_count === 'function' ? Number(app.gui_count(state)) : 0;
             const gWords = gCount > 0 ? Number(app.gui_words_ptr(state)) : 0;
             const gGlass = typeof app.gui_has_glass === 'function' ? (Number(app.gui_has_glass(state)) !== 0) : false;
             if (typeof app.gui_atlas_ptr === 'function') {
-              gui2.syncAtlas(
-                mem,
-                Number(app.gui_atlas_ptr(state)),
-                Number(app.gui_atlas_w(state)),
-                Number(app.gui_atlas_h(state)),
-                Number(app.gui_atlas_gen(state))
-              );
+              gui2.syncAtlas(mem, Number(app.gui_atlas_ptr(state)), Number(app.gui_atlas_w(state)), Number(app.gui_atlas_h(state)), Number(app.gui_atlas_gen(state)));
             }
-            if (hasSceneBg && gGlass) {
-              gui2.runBlur(enc, sceneSrc, sceneSrc === sceneTex ? pW : bgW, sceneSrc === sceneTex ? pH : bgH);
-            }
-            const pass = enc.beginRenderPass({
-              colorAttachments: [{
-                view: swapTex.createView(),
-                loadOp: 'clear',
-                clearValue: { r: 0.051, g: 0.063, b: 0.086, a: 1.0 },
-                storeOp: 'store'
-              }]
-            });
+            if (hasSceneBg && gGlass) gui2.runBlur(enc, sceneSrc, sceneSrc === sceneTex ? pW : bgW, sceneSrc === sceneTex ? pH : bgH);
+            const pass = enc.beginRenderPass({ colorAttachments: [{ view: swapTex.createView(), loadOp: 'clear', clearValue: { r: 0.051, g: 0.063, b: 0.086, a: 1.0 }, storeOp: 'store' }] });
             if (hasSceneBg) gui2.blitScene(pass, sceneSrc);
             if (gCount > 0) gui2.drawUi(pass, mem, gWords, gCount, logicalW, logicalH, dpr, hasSceneBg && gGlass, bgTex);
             pass.end();
@@ -368,9 +209,7 @@
                 if (errs[0] || errs[1]) triggerLost(String(errs[0] || errs[1]));
               }).catch(function (e) { triggerLost(String(e)); });
             }
-          } catch (e) {
-            triggerLost(e && e.message ? e.message : String(e));
-          }
+          } catch (e) { triggerLost(e && e.message ? e.message : String(e)); }
         }
       };
     } catch (err) {
@@ -380,33 +219,25 @@
     }
   }
 
-  // --- WebGL 2 Host (Optional 3D Scene -> Offscreen -> Dual-Kawase -> GUI2) ---
+  // --- WebGL 2 Host ---
   function initWebGL2Host(cvs, onLost) {
     const gl = cvs.getContext('webgl2', { antialias: false, alpha: false, depth: false, preserveDrawingBuffer: false });
     if (!gl) return null;
     const gui2 = createWebGL2Gui2(gl);
     if (!gui2) return null;
     const scene3d = (typeof createScene3DWebGL2 === 'function') ? createScene3DWebGL2(gl) : null;
-    const sceneTex = gl.createTexture();
-    const sceneFbo = gl.createFramebuffer();
-    const bgTex = gl.createTexture();
+    const sceneTex = gl.createTexture(), sceneFbo = gl.createFramebuffer(), bgTex = gl.createTexture();
     let rtW = 0, rtH = 0, bgW = 1, bgH = 1;
-    gl.activeTexture(gl.TEXTURE8);
-    gl.bindTexture(gl.TEXTURE_2D, bgTex);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.activeTexture(gl.TEXTURE8); gl.bindTexture(gl.TEXTURE_2D, bgTex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([13, 16, 22, 255]));
     function ensureScene(pW, pH) {
       if (pW === rtW && pH === rtH) return;
       rtW = Math.max(1, pW); rtH = Math.max(1, pH);
-      gl.activeTexture(gl.TEXTURE7);
-      gl.bindTexture(gl.TEXTURE_2D, sceneTex);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.activeTexture(gl.TEXTURE7); gl.bindTexture(gl.TEXTURE_2D, sceneTex);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, rtW, rtH, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
       gl.bindFramebuffer(gl.FRAMEBUFFER, sceneFbo);
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, sceneTex, 0);
@@ -420,16 +251,13 @@
       render: function (app, state, pixelsPtr, logicalW, logicalH, dirtyMask, physW, physH, dpr) {
         ensureScene(physW, physH);
         const mem = app.memory.buffer;
-        let hasSceneBg = false;
-        let sceneSrc = sceneTex;
-        let sceneW = rtW, sceneH = rtH;
+        let hasSceneBg = false, sceneSrc = sceneTex, sceneW = rtW, sceneH = rtH;
         const hasMesh = scene3d && typeof app.mesh_uniforms_ptr === 'function';
         if (hasMesh && scene3d.isActive(app, state, mem)) {
           scene3d.renderTo(sceneFbo, app, state, mem, dirtyMask, rtW, rtH);
           hasSceneBg = true;
         } else if (pixelsPtr > 0 && logicalW > 0 && logicalH > 0 && ((dirtyMask & 1) !== 0 || bgW !== logicalW || bgH !== logicalH)) {
-          gl.activeTexture(gl.TEXTURE8);
-          gl.bindTexture(gl.TEXTURE_2D, bgTex);
+          gl.activeTexture(gl.TEXTURE8); gl.bindTexture(gl.TEXTURE_2D, bgTex);
           gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 1);
           if (logicalW !== bgW || logicalH !== bgH) {
             bgW = logicalW; bgH = logicalH;
@@ -438,39 +266,25 @@
             gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, bgW, bgH, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(mem, pixelsPtr, bgW * bgH * 4));
           }
           gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
-          sceneSrc = bgTex; sceneW = bgW; sceneH = bgH;
-          hasSceneBg = true;
+          sceneSrc = bgTex; sceneW = bgW; sceneH = bgH; hasSceneBg = true;
         } else if (bgW > 1 && bgH > 1) {
-          sceneSrc = bgTex; sceneW = bgW; sceneH = bgH;
-          hasSceneBg = true;
+          sceneSrc = bgTex; sceneW = bgW; sceneH = bgH; hasSceneBg = true;
         }
         const gCount = typeof app.gui_count === 'function' ? Number(app.gui_count(state)) : 0;
         const gWords = gCount > 0 ? Number(app.gui_words_ptr(state)) : 0;
         const gGlass = typeof app.gui_has_glass === 'function' ? (Number(app.gui_has_glass(state)) !== 0) : false;
         if (typeof app.gui_atlas_ptr === 'function') {
-          gui2.syncAtlas(
-            mem,
-            Number(app.gui_atlas_ptr(state)),
-            Number(app.gui_atlas_w(state)),
-            Number(app.gui_atlas_h(state)),
-            Number(app.gui_atlas_gen(state))
-          );
+          gui2.syncAtlas(mem, Number(app.gui_atlas_ptr(state)), Number(app.gui_atlas_w(state)), Number(app.gui_atlas_h(state)), Number(app.gui_atlas_gen(state)));
         }
         if (hasSceneBg && gGlass) gui2.runBlur(sceneSrc, sceneW, sceneH);
-        if (hasSceneBg) {
-          gui2.blitScene(sceneSrc, rtW, rtH);
-        } else {
-          gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-          gl.viewport(0, 0, rtW, rtH);
-          gl.clearColor(0.051, 0.063, 0.086, 1.0);
-          gl.clear(gl.COLOR_BUFFER_BIT);
-        }
+        if (hasSceneBg) { gui2.blitScene(sceneSrc, rtW, rtH); }
+        else { gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, rtW, rtH); gl.clearColor(0.051, 0.063, 0.086, 1.0); gl.clear(gl.COLOR_BUFFER_BIT); }
         if (gCount > 0) gui2.drawUi(mem, gWords, gCount, logicalW, logicalH, rtW, rtH, dpr, hasSceneBg && gGlass, bgTex);
       }
     };
   }
 
-  // --- IndexedDB Blob Store (opaque bytes only, keyed by string) ---
+  // --- Opaque IndexedDB Syscalls ---
   let idbPromise = null;
   function openStore() {
     if (idbPromise) return idbPromise;
@@ -516,9 +330,7 @@
 
   // --- Main Boot ---
   async function start() {
-    const raw = document.getElementById('module').textContent;
-    const wasmBytes = decodeBase64(raw);
-    const inst = await WebAssembly.instantiate(wasmBytes, {});
+    const inst = await WebAssembly.instantiate(decodeBase64(document.getElementById('module').textContent), {});
     const app = inst.instance.exports;
 
     const maxW = typeof app.max_width === 'function' ? Number(app.max_width()) : 2560;
@@ -528,36 +340,9 @@
     const alignedState = (app.memory.buffer.byteLength + 15) & ~15;
     const pixelsPtr = (alignedState + sessionSize + 15) & ~15;
     const needed = pixelsPtr + pixelBytes + 65536;
-    if (needed > app.memory.buffer.byteLength) {
-      const pages = Math.ceil((needed - app.memory.buffer.byteLength) / 65536);
-      app.memory.grow(pages);
-    }
+    if (needed > app.memory.buffer.byteLength) app.memory.grow(Math.ceil((needed - app.memory.buffer.byteLength) / 65536));
     const state = alignedState;
-    (function loadEmbeddedFpak() {
-      const el = document.getElementById('fabrica-assets');
-      if (!el || typeof app.wasm_fmesh_buf_ptr !== 'function' || typeof app.wasm_load_fmesh !== 'function') return;
-      const bytes = decodeBase64(el.textContent || '');
-      if (bytes.length < 8 || bytes[0] !== 0x46 || bytes[1] !== 0x50 || bytes[2] !== 0x41 || bytes[3] !== 0x4B) return;
-      const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-      let count = dv.getUint32(4, true);
-      let off = 8;
-      if (bytes.length >= 16 && count === 1 && dv.getUint32(12, true) === bytes.length) {
-        count = dv.getUint32(8, true);
-        off = 16;
-      }
-      const ptr = Number(app.wasm_fmesh_buf_ptr(state));
-      const cap = Number(app.wasm_fmesh_buf_cap(state));
-      for (let i = 0; i < count && off + 8 <= bytes.length; i++) {
-        const slot = dv.getUint32(off, true);
-        const len = dv.getUint32(off + 4, true);
-        off += 8;
-        if (len > 0 && len <= cap && off + len <= bytes.length) {
-          new Uint8Array(app.memory.buffer, ptr, len).set(bytes.subarray(off, off + len));
-          app.wasm_load_fmesh(state, slot, len);
-        }
-        off += len;
-      }
-    })();
+
     app.boot(state);
     (function loadEmbeddedDefaultBios() {
       const el = document.getElementById('default-bios');
@@ -572,22 +357,16 @@
       }
     })();
 
-    // GPU initialization: WebGPU -> WebGL 2 -> CPU 2D canvas.
     const qs = new URLSearchParams(location.search);
     const gpuPref = (qs.get('gpu') || '').toLowerCase();
-    let gpu = null;
-    let ctx2d = null;
-    let img2d = null;
-    let curLogicalW = Number(app.width());
-    let curLogicalH = Number(app.height());
-    let curDpr = Math.min(2, window.devicePixelRatio || 1);
+    let gpu = null, ctx2d = null, img2d = null;
+    let curLogicalW = Number(app.width()), curLogicalH = Number(app.height()), curDpr = Math.min(2, window.devicePixelRatio || 1);
 
     function syncSize() {
       curDpr = Math.min(2, window.devicePixelRatio || 1);
       const cw = Math.max(640, Math.min(maxW, Math.floor(window.innerWidth)));
       const ch = Math.max(480, Math.min(maxH, Math.floor(window.innerHeight)));
-      curLogicalW = cw;
-      curLogicalH = ch;
+      curLogicalW = cw; curLogicalH = ch;
       canvas.width = Math.max(1, Math.floor(cw * curDpr));
       canvas.height = Math.max(1, Math.floor(ch * curDpr));
       if (typeof app.resize === 'function') app.resize(state, cw, ch);
@@ -616,15 +395,10 @@
       }
       if (!gpu) {
         ctx2d = activeCanvas.getContext('2d');
-        activeCanvas.width = curLogicalW;
-        activeCanvas.height = curLogicalH;
+        activeCanvas.width = curLogicalW; activeCanvas.height = curLogicalH;
       }
-      if (typeof app.gpu_set_active === 'function') {
-        app.gpu_set_active(state, gpu ? gpu.backendCode : 0);
-      }
-      if (typeof app.set_l2_active === 'function' && (!gpu || gpu.backendCode !== 1)) {
-        app.set_l2_active(state, 0);
-      }
+      if (typeof app.gpu_set_active === 'function') app.gpu_set_active(state, gpu ? gpu.backendCode : 0);
+      if (typeof app.set_l2_active === 'function' && (!gpu || gpu.backendCode !== 1)) app.set_l2_active(state, 0);
       bindInput(activeCanvas);
     }
 
@@ -649,93 +423,74 @@
         const p = canvasPos(e);
         if (typeof app.motion === 'function') app.motion(state, p.x, p.y);
       });
-      el.addEventListener('pointercancel', function () {
-        if (typeof app.cancel === 'function') app.cancel(state);
-      });
+      el.addEventListener('pointercancel', function () { if (typeof app.cancel === 'function') app.cancel(state); });
       el.addEventListener('wheel', function (e) {
         e.preventDefault();
         if (typeof app.scroll === 'function') app.scroll(state, e.deltaY, e.deltaMode ? 1 : 0);
       }, { passive: false });
     }
-    let ffHeld = false;
-    let wasTurbo = false;
-    function isBackquoteEvent(e, kc) {
-      return e.code === 'Backquote' || kc === 192 || e.key === '`' || e.key === '~';
-    }
-    function flushAudioRing() {
-      if (audioWorkletNode) {
-        try { audioWorkletNode.port.postMessage({ flush: true }); } catch (_) {}
-      }
-      fbRd = 0; fbWr = 0; fbFrac = 0.0; fbPrimed = false;
-    }
-    window.addEventListener('blur', function () {
-      if (ffHeld) {
-        ffHeld = false;
-        if (typeof app.key_up === 'function') app.key_up(state, 192);
-      }
-    });
+    window.addEventListener('blur', function () { if (typeof app.key_up === 'function') app.key_up(state, 192); });
     window.addEventListener('keydown', function (e) {
       unlockAudio();
       const kc = e.code === 'Backquote' ? 192 : (e.keyCode || e.which || (e.key === 'Escape' ? 27 : (e.key === 'Tab' ? 9 : 0)));
-      if (kc === 32 || (kc >= 37 && kc <= 40) || kc === 8 || kc === 9 || kc === 116 || kc === 120 || kc === 192) e.preventDefault();
-      if (isBackquoteEvent(e, kc)) {
-        if (typeof app.key === 'function') app.key(state, 192, e.repeat ? 1 : 0);
-        if (!e.ctrlKey && !e.metaKey && !e.altKey) ffHeld = true;
-        return;
-      }
+      if (kc === 32 || (kc >= 37 && kc <= 40) || kc === 8 || kc === 9 || (kc >= 112 && kc <= 116) || kc === 120 || kc === 192) e.preventDefault();
       if (typeof app.key === 'function') app.key(state, kc, e.repeat ? 1 : 0);
-      if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key && e.key.length === 1 && typeof app.key_char === 'function') {
+      if (kc !== 192 && !e.ctrlKey && !e.metaKey && !e.altKey && e.key && e.key.length === 1 && typeof app.key_char === 'function') {
         const ch = e.key.charCodeAt(0);
         if (ch >= 32 && ch <= 126) app.key_char(state, ch);
       }
     });
     window.addEventListener('keyup', function (e) {
       const kc = e.code === 'Backquote' ? 192 : (e.keyCode || e.which || (e.key === 'Escape' ? 27 : (e.key === 'Tab' ? 9 : 0)));
-      if (isBackquoteEvent(e, kc)) ffHeld = false;
       if (typeof app.key_up === 'function') app.key_up(state, kc);
     });
     function syncRouteHash() {
       if (typeof app.set_route_hash !== 'function') return;
       const h = (window.location.hash || '').toLowerCase();
-      const code = h === '#workbench' ? 1 : (h === '#bottom' ? 2 : 0);
-      app.set_route_hash(state, code);
+      app.set_route_hash(state, h === '#workbench' ? 1 : (h === '#bottom' ? 2 : 0));
     }
     syncRouteHash();
     window.addEventListener('hashchange', syncRouteHash);
 
-    // --- Drag & Drop File Syscall Bridge ---
-    window.addEventListener('dragover', function (e) {
-      e.preventDefault();
-      if (typeof app.set_drop_hover === 'function') app.set_drop_hover(state, 1);
-    });
-    window.addEventListener('dragleave', function (e) {
-      if (e.relatedTarget === null && typeof app.set_drop_hover === 'function') app.set_drop_hover(state, 0);
-    });
+    // --- Drag & Drop / Media Syscall Bridge (classification & CUE parsing live in pure Omega) ---
+    window.addEventListener('dragover', function (e) { e.preventDefault(); if (typeof app.set_drop_hover === 'function') app.set_drop_hover(state, 1); });
+    window.addEventListener('dragleave', function (e) { if (e.relatedTarget === null && typeof app.set_drop_hover === 'function') app.set_drop_hover(state, 0); });
     window.addEventListener('drop', function (e) {
       e.preventDefault();
       if (typeof app.set_drop_hover === 'function') app.set_drop_hover(state, 0);
       const list = e.dataTransfer && e.dataTransfer.files ? Array.from(e.dataTransfer.files) : [];
-      if (list.length > 0) handleDroppedFiles(list, 'auto');
+      if (list.length > 0) handleDroppedFiles(list, 0);
     });
 
-    let pendingPickerMode = 'rom';
+    let pendingPickerMode = 1;
     fileInput.addEventListener('change', function () {
       const list = fileInput.files ? Array.from(fileInput.files) : [];
       fileInput.value = '';
       if (list.length > 0) handleDroppedFiles(list, pendingPickerMode);
     });
 
-    let discArenaPtr = (pixelsPtr + pixelBytes + 15) & ~15;
-    let discArenaCap = 0;
+    let discArenaPtr = (pixelsPtr + pixelBytes + 15) & ~15, discArenaCap = 0;
     function ensureDiscArena(totalBytes) {
       if (totalBytes <= discArenaCap) return discArenaPtr;
-      const needed = discArenaPtr + totalBytes + 65536;
-      if (needed > app.memory.buffer.byteLength) {
-        const pages = Math.ceil((needed - app.memory.buffer.byteLength) / 65536);
-        app.memory.grow(pages);
-      }
+      const needed2 = discArenaPtr + totalBytes + 65536;
+      if (needed2 > app.memory.buffer.byteLength) app.memory.grow(Math.ceil((needed2 - app.memory.buffer.byteLength) / 65536));
       discArenaCap = Math.max(discArenaCap, totalBytes);
       return discArenaPtr;
+    }
+
+    function writeMediaName(name) {
+      if (typeof app.media_name_ptr !== 'function') return 0;
+      const bytes = textEnc.encode(name || '');
+      const n = Math.min(128, bytes.length);
+      new Uint8Array(app.memory.buffer, Number(app.media_name_ptr(state)), n).set(bytes.subarray(0, n));
+      return n;
+    }
+
+    function classifyDropped(file, modeCode) {
+      if (typeof app.classify_media !== 'function') return 5;
+      const n = writeMediaName(file.name);
+      const sz = file.size || 0;
+      return Number(app.classify_media(state, n, sz >>> 0, Math.floor(sz / 4294967296) >>> 0, modeCode));
     }
 
     function biosStorageKey() {
@@ -743,44 +498,28 @@
       return bcap === 16384 ? 'bios:gba' : ('bios:' + bcap + ':' + (location.pathname.split('/').pop() || 'studio'));
     }
 
-    function parseCueSheet(cueText) {
-      const lines = cueText.split(/\r?\n/);
-      const entries = [];
-      let curFile = null, curTrack = null;
-      for (let i = 0; i < lines.length; i++) {
-        const ln = lines[i].trim();
-        const fm = ln.match(/^FILE\s+(?:"([^"]+)"|(\S+))\s+/i);
-        if (fm) { curFile = (fm[1] || fm[2]).trim(); continue; }
-        const tm = ln.match(/^TRACK\s+(\d+)\s+(\S+)/i);
-        if (tm) {
-          curTrack = { file: curFile, num: parseInt(tm[1], 10), isAudio: /AUDIO/i.test(tm[2]), lba: 0 };
-          entries.push(curTrack);
-          continue;
-        }
-        const im = ln.match(/^INDEX\s+01\s+(\d+):(\d+):(\d+)/i);
-        if (im && curTrack) {
-          curTrack.lba = (parseInt(im[1], 10) * 60 + parseInt(im[2], 10)) * 75 + parseInt(im[3], 10);
-        }
+    function omegaQsKey() {
+      if (typeof app.format_qs_key === 'function' && typeof app.qs_key_ptr === 'function') {
+        const len = Number(app.format_qs_key(state));
+        if (len > 0) return textDec.decode(new Uint8Array(app.memory.buffer, Number(app.qs_key_ptr(state)), len));
       }
-      return entries;
+      return 'qs:' + (typeof app.rom_id_hash === 'function' ? (Number(app.rom_id_hash(state)) >>> 0) : 0);
     }
 
-    async function handleDroppedFiles(files, mode) {
+    async function handleDroppedFiles(files, modeCode) {
       const primary = files[0];
-      const pName = (primary.name || '').toLowerCase();
-      const biosCap = typeof app.bios_buf_cap === 'function' ? Number(app.bios_buf_cap(state)) : 16384;
-      const isBios = files.length === 1 && (mode === 'bios' || (mode === 'auto' && (pName.endsWith('.bin') || pName.endsWith('.bios')) && primary.size === biosCap));
-      const isSav = files.length === 1 && (mode === 'sav' || (mode === 'auto' && (pName.endsWith('.sav') || pName.endsWith('.srm') || pName.endsWith('.eep') || pName.endsWith('.fla') || pName.endsWith('.mcr') || pName.endsWith('.mcd') || pName.endsWith('.mpk'))));
-      if (isBios && typeof app.bios_buf_ptr === 'function' && typeof app.load_bios === 'function') {
+      const cls0 = files.length === 1 ? classifyDropped(primary, modeCode) : 5;
+      if (cls0 === 1 && typeof app.bios_buf_ptr === 'function' && typeof app.load_bios === 'function') {
         const buf = new Uint8Array(await primary.arrayBuffer());
-        const n = Math.min(buf.length, biosCap);
+        const cap = typeof app.bios_buf_cap === 'function' ? Number(app.bios_buf_cap(state)) : 16384;
+        const n = Math.min(buf.length, cap);
         new Uint8Array(app.memory.buffer, Number(app.bios_buf_ptr(state)), n).set(buf.subarray(0, n));
         const ok = Number(app.load_bios(state, n));
         if (ok) await idbPut(biosStorageKey(), buf.slice(0, n));
         if (typeof app.host_notify === 'function') app.host_notify(state, 2, ok);
         return;
       }
-      if (isSav && typeof app.save_ram_ptr === 'function' && typeof app.load_save_ram === 'function') {
+      if (cls0 === 2 && typeof app.save_ram_ptr === 'function' && typeof app.load_save_ram === 'function') {
         const buf = new Uint8Array(await primary.arrayBuffer());
         const cap = Number(app.save_ram_len(state)) || 131072;
         const n = Math.min(buf.length, cap);
@@ -791,49 +530,43 @@
         return;
       }
       if (typeof app.load_disc === 'function') {
-        const sbiFile = files.find(function (f) { return (f.name || '').toLowerCase().endsWith('.sbi'); });
-        const cueFile = files.find(function (f) { return (f.name || '').toLowerCase().endsWith('.cue'); });
-        const binFiles = files.filter(function (f) {
-          const n = (f.name || '').toLowerCase();
-          return n.endsWith('.bin') || n.endsWith('.img') || n.endsWith('.iso') || n.endsWith('.chd') || n.endsWith('.exe') || n.endsWith('.psx') || n.endsWith('.zip');
-        });
+        let cueFile = null, sbiFile = null;
+        const binFiles = [];
+        for (let i = 0; i < files.length; i++) {
+          const c = classifyDropped(files[i], 0);
+          if (c === 3) cueFile = files[i];
+          else if (c === 4) sbiFile = files[i];
+          else if (c === 5) binFiles.push(files[i]);
+        }
         if (typeof app.clear_cue_tracks === 'function') app.clear_cue_tracks(state);
         if (sbiFile && typeof app.sbi_buf_ptr === 'function' && typeof app.set_sbi_len === 'function') {
           const sbiBytes = new Uint8Array(await sbiFile.arrayBuffer());
-          const scap = typeof app.sbi_buf_cap === 'function' ? Number(app.sbi_buf_cap(state)) : 16384;
-          const sn = Math.min(sbiBytes.length, scap);
+          const sn = Math.min(sbiBytes.length, typeof app.sbi_buf_cap === 'function' ? Number(app.sbi_buf_cap(state)) : 16384);
           new Uint8Array(app.memory.buffer, Number(app.sbi_buf_ptr(state)), sn).set(sbiBytes.subarray(0, sn));
           app.set_sbi_len(state, sn);
         }
         let orderedFiles = binFiles.length > 0 ? binFiles : [primary];
-        let cueTracks = [];
-        if (cueFile && binFiles.length > 0) {
-          const parsed = parseCueSheet(await cueFile.text());
-          const byBase = new Map();
-          for (let i = 0; i < binFiles.length; i++) {
-            byBase.set(binFiles[i].name.toLowerCase(), binFiles[i]);
-          }
-          const uniqueFiles = [];
-          const fileStartLba = new Map();
-          let runningSectors = 0;
-          for (let i = 0; i < parsed.length; i++) {
-            const fname = (parsed[i].file || '').split(/[\\/]/).pop().toLowerCase();
-            let matched = byBase.get(fname);
-            if (!matched && binFiles.length === 1) matched = binFiles[0];
-            if (matched && !fileStartLba.has(matched)) {
-              fileStartLba.set(matched, runningSectors);
-              uniqueFiles.push(matched);
-              runningSectors += Math.floor(matched.size / 2352);
+        let cueParsedOk = false;
+        if (cueFile && binFiles.length > 0 && typeof app.cue_buf_ptr === 'function' && typeof app.cue_parse === 'function') {
+          const cb = new Uint8Array(await cueFile.arrayBuffer());
+          const cn = Math.min(cb.length, Number(app.cue_buf_cap(state)));
+          new Uint8Array(app.memory.buffer, Number(app.cue_buf_ptr(state)), cn).set(cb.subarray(0, cn));
+          const fileCount = Number(app.cue_parse(state, cn));
+          if (fileCount > 0) {
+            const matchedList = [];
+            for (let fi = 0; fi < fileCount; fi++) {
+              let picked = null;
+              for (let bi = 0; bi < binFiles.length; bi++) {
+                const nl = writeMediaName(binFiles[bi].name);
+                if (Number(app.cue_match_file(state, fi, nl)) !== 0) { picked = binFiles[bi]; break; }
+              }
+              if (!picked && binFiles.length === 1) picked = binFiles[0];
+              if (picked) {
+                matchedList.push(picked);
+                app.cue_commit_file_size(state, fi, picked.size >>> 0, Math.floor(picked.size / 4294967296) >>> 0);
+              }
             }
-          }
-          if (uniqueFiles.length > 0) {
-            orderedFiles = uniqueFiles;
-            for (let i = 0; i < parsed.length; i++) {
-              const fname = (parsed[i].file || '').split(/[\\/]/).pop().toLowerCase();
-              const matched = byBase.get(fname) || (binFiles.length === 1 ? binFiles[0] : null);
-              const baseLba = matched ? (fileStartLba.get(matched) || 0) : 0;
-              cueTracks.push({ lba: baseLba + parsed[i].lba, isAudio: parsed[i].isAudio ? 1 : 0 });
-            }
+            if (matchedList.length > 0) { orderedFiles = matchedList; cueParsedOk = true; }
           }
         }
         let totalSize = 0;
@@ -845,33 +578,24 @@
           let dstOff = 0;
           for (let i = 0; i < orderedFiles.length; i++) {
             const f = orderedFiles[i];
-            if (f.size <= CHUNK) {
-              const all = new Uint8Array(await f.arrayBuffer());
-              new Uint8Array(app.memory.buffer, arenaPtr + dstOff, all.length).set(all);
-              dstOff += all.length;
-            } else {
-              for (let off = 0; off < f.size; off += CHUNK) {
-                const chunk = new Uint8Array(await f.slice(off, Math.min(f.size, off + CHUNK)).arrayBuffer());
-                new Uint8Array(app.memory.buffer, arenaPtr + dstOff, chunk.length).set(chunk);
-                dstOff += chunk.length;
-              }
+            for (let off = 0; off < f.size; off += CHUNK) {
+              const chunk = new Uint8Array(await f.slice(off, Math.min(f.size, off + CHUNK)).arrayBuffer());
+              new Uint8Array(app.memory.buffer, arenaPtr + dstOff, chunk.length).set(chunk);
+              dstOff += chunk.length;
             }
           }
-          if (typeof app.add_cue_track === 'function') {
-            for (let i = 0; i < cueTracks.length; i++) app.add_cue_track(state, cueTracks[i].lba, cueTracks[i].isAudio);
-          }
-          const isSwap = mode === 'swap' && typeof app.swap_disc === 'function';
+          if (cueParsedOk && typeof app.cue_apply_tracks === 'function') app.cue_apply_tracks(state);
+          const isSwap = modeCode === 4 && typeof app.swap_disc === 'function';
           const ok = isSwap ? Number(app.swap_disc(state, arenaPtr, totalSize)) : Number(app.load_disc(state, arenaPtr, totalSize));
           if (typeof app.host_notify === 'function') app.host_notify(state, isSwap ? 19 : 1, ok);
           if (ok && !isSwap) restoreSramFromIdb();
           return;
         }
       }
-      if (typeof app.begin_streamed_disc === 'function' && typeof app.disc_chunk_ptr === 'function' && typeof app.disc_chunk_cap === 'function' && typeof app.disc_commit_chunk === 'function') {
+      if (typeof app.begin_streamed_disc === 'function' && typeof app.disc_chunk_ptr === 'function') {
         const chunkCap = Number(app.disc_chunk_cap(state)) || 262144;
         const totalSize = primary.size || 0;
-        const okStart = Number(app.begin_streamed_disc(state, totalSize >>> 0, Math.floor(totalSize / 4294967296) >>> 0));
-        if (okStart) {
+        if (Number(app.begin_streamed_disc(state, totalSize >>> 0, Math.floor(totalSize / 4294967296) >>> 0))) {
           for (let off = 0; off < totalSize; off += chunkCap) {
             const chunk = new Uint8Array(await primary.slice(off, Math.min(totalSize, off + chunkCap)).arrayBuffer());
             new Uint8Array(app.memory.buffer, Number(app.disc_chunk_ptr(state)), chunk.length).set(chunk);
@@ -906,11 +630,9 @@
     }
     async function restoreSramFromIdb() {
       if (typeof app.rom_id_hash !== 'function' || typeof app.save_ram_ptr !== 'function') return;
-      const h = Number(app.rom_id_hash(state));
-      const b = await idbGet('sram:' + h);
+      const b = await idbGet('sram:' + Number(app.rom_id_hash(state)));
       if (b && b.length > 0) {
-        const cap = Number(app.save_ram_len(state)) || b.length;
-        const n = Math.min(b.length, cap);
+        const n = Math.min(b.length, Number(app.save_ram_len(state)) || b.length);
         new Uint8Array(app.memory.buffer, Number(app.save_ram_ptr(state)), n).set(b.subarray(0, n));
         app.load_save_ram(state, n);
       }
@@ -928,155 +650,90 @@
       }
     }
 
-    // --- Off-Thread Web AudioWorklet Pump (Fractional Resampling + +/-1.2% DRC + Soft Underrun Fade) ---
+    // --- Dumb Off-Thread Stereo f32 Ring AudioWorklet (100% of DSP/resampling/DRC lives in Omega) ---
     let audioCtx = null, audioWorkletNode = null, audioFallbackNode = null, audioWorkletStarting = false;
-    let audioSrcRate = 44100;
+    let audioRingFill = 0;
     const AUDIO_WORKLET_SRC = `
-class NostalgiaAudioProcessor extends AudioWorkletProcessor {
+class NostalgiaRingSink extends AudioWorkletProcessor {
   constructor() {
     super();
-    this.CAP = 16384;
-    this.MASK = 16383;
-    this.ringL = new Float32Array(this.CAP);
-    this.ringR = new Float32Array(this.CAP);
-    this.rd = 0;
-    this.wr = 0;
-    this.frac = 0.0;
-    this.srcRate = 44100;
-    this.vol = 0.8;
-    this.primed = false;
-    this.lastL = 0.0;
-    this.lastR = 0.0;
+    this.CAP = 16384; this.M = 16383;
+    this.L = new Float32Array(16384); this.R = new Float32Array(16384);
+    this.rd = 0; this.wr = 0; this.primed = false; this.lL = 0; this.lR = 0; this.q = 0;
     this.port.onmessage = (ev) => {
       const m = ev.data;
       if (!m) return;
-      if (m.srcRate > 0) this.srcRate = m.srcRate;
-      if (typeof m.vol === 'number') this.vol = m.vol;
-      if (m.flush) {
-        this.rd = this.wr = 0;
-        this.frac = 0.0;
-        this.primed = false;
-        return;
-      }
-      const pcm = m.pcm;
-      if (!pcm) return;
-      const frames = pcm.length >> 1;
-      for (let i = 0; i < frames; i++) {
-        const nextWr = (this.wr + 1) & this.MASK;
-        if (nextWr === this.rd) {
-          this.rd = (this.rd + 1) & this.MASK;
-        }
-        this.ringL[this.wr] = pcm[i * 2] * (1.0 / 32768.0);
-        this.ringR[this.wr] = pcm[i * 2 + 1] * (1.0 / 32768.0);
-        this.wr = nextWr;
+      if (m.flush) { this.rd = this.wr = 0; this.primed = false; return; }
+      const f = m.f32;
+      if (!f) return;
+      for (let i = 0, n = f.length >> 1; i < n; i++) {
+        const nw = (this.wr + 1) & this.M;
+        if (nw === this.rd) this.rd = (this.rd + 1) & this.M;
+        this.L[this.wr] = f[i * 2]; this.R[this.wr] = f[i * 2 + 1];
+        this.wr = nw;
       }
     };
   }
-  avail() {
-    return (this.wr - this.rd) & this.MASK;
-  }
-  process(inputs, outputs) {
+  process(_, outputs) {
     const out = outputs[0];
     if (!out || out.length < 2) return true;
-    const outL = out[0], outR = out[1];
-    const targetFill = Math.max(512, Math.min(6144, Math.round(this.srcRate * 0.055)));
-    let av = this.avail();
+    const oL = out[0], oR = out[1];
+    const target = Math.max(512, Math.min(6144, Math.round(sampleRate * 0.055)));
+    let av = (this.wr - this.rd) & this.M;
     if (!this.primed) {
-      if (av >= targetFill) {
-        this.primed = true;
-      } else {
-        for (let i = 0; i < outL.length; i++) {
-          this.lastL *= 0.992; this.lastR *= 0.992;
-          outL[i] = this.lastL; outR[i] = this.lastR;
-        }
+      if (av >= target) this.primed = true;
+      else {
+        for (let i = 0; i < oL.length; i++) { this.lL *= 0.992; this.lR *= 0.992; oL[i] = this.lL; oR[i] = this.lR; }
+        if ((++this.q & 3) === 0) this.port.postMessage(av);
         return true;
       }
     }
-    const err = Math.max(-1.0, Math.min(1.0, (av - targetFill) / targetFill));
-    const step = (this.srcRate / sampleRate) * (1.0 + 0.012 * err);
-    const v = this.vol;
-    for (let i = 0; i < outL.length; i++) {
-      av = this.avail();
-      if (av >= 2) {
-        const i0 = this.rd;
-        const i1 = (this.rd + 1) & this.MASK;
-        const f = this.frac;
-        const sL = (this.ringL[i0] + (this.ringL[i1] - this.ringL[i0]) * f) * v;
-        const sR = (this.ringR[i0] + (this.ringR[i1] - this.ringR[i0]) * f) * v;
-        this.lastL = sL; this.lastR = sR;
-        outL[i] = sL; outR[i] = sR;
-        this.frac += step;
-        const adv = Math.floor(this.frac);
-        if (adv > 0) {
-          const take = Math.min(adv, av - 1);
-          this.rd = (this.rd + take) & this.MASK;
-          this.frac -= adv;
-        }
+    for (let i = 0; i < oL.length; i++) {
+      if (this.rd !== this.wr) {
+        this.lL = oL[i] = this.L[this.rd]; this.lR = oR[i] = this.R[this.rd];
+        this.rd = (this.rd + 1) & this.M;
       } else {
-        this.primed = false;
-        this.lastL *= 0.992; this.lastR *= 0.992;
-        outL[i] = this.lastL; outR[i] = this.lastR;
+        this.primed = false; this.lL *= 0.992; this.lR *= 0.992; oL[i] = this.lL; oR[i] = this.lR;
       }
     }
+    if ((++this.q & 3) === 0) this.port.postMessage((this.wr - this.rd) & this.M);
     return true;
   }
 }
-registerProcessor('nostalgia-audio', NostalgiaAudioProcessor);
+registerProcessor('nostalgia-audio', NostalgiaRingSink);
 `;
-    const fbRingL = new Float32Array(16384);
-    const fbRingR = new Float32Array(16384);
-    let fbRd = 0, fbWr = 0, fbFrac = 0.0, fbPrimed = false, fbLastL = 0.0, fbLastR = 0.0;
+    const fbL = new Float32Array(16384), fbR = new Float32Array(16384);
+    let fbRd = 0, fbWr = 0, fbPrimed = false, fbLL = 0, fbLR = 0;
+    function flushAudioRing() {
+      if (audioWorkletNode) try { audioWorkletNode.port.postMessage({ flush: true }); } catch (_) {}
+      fbRd = fbWr = 0; fbPrimed = false; audioRingFill = 0;
+    }
     function startFallbackAudio() {
       if (!audioCtx || audioFallbackNode) return;
       audioFallbackNode = audioCtx.createScriptProcessor(1024, 0, 2);
       audioFallbackNode.onaudioprocess = function (ev) {
-        const outL = ev.outputBuffer.getChannelData(0);
-        const outR = ev.outputBuffer.getChannelData(1);
-        const vol = (typeof app.get_volume === 'function' ? Number(app.get_volume(state)) : 200) / 255.0;
-        const targetFill = Math.max(512, Math.min(6144, Math.round(audioSrcRate * 0.055)));
+        const oL = ev.outputBuffer.getChannelData(0), oR = ev.outputBuffer.getChannelData(1);
+        const target = Math.max(512, Math.min(6144, Math.round(audioCtx.sampleRate * 0.055)));
         let av = (fbWr - fbRd) & 16383;
         if (!fbPrimed) {
-          if (av >= targetFill) fbPrimed = true;
-          else {
-            for (let i = 0; i < outL.length; i++) {
-              fbLastL *= 0.992; fbLastR *= 0.992;
-              outL[i] = fbLastL; outR[i] = fbLastR;
-            }
-            return;
-          }
+          if (av >= target) fbPrimed = true;
+          else { for (let i = 0; i < oL.length; i++) { fbLL *= 0.992; fbLR *= 0.992; oL[i] = fbLL; oR[i] = fbLR; } audioRingFill = av; return; }
         }
-        const err = Math.max(-1.0, Math.min(1.0, (av - targetFill) / targetFill));
-        const step = (audioSrcRate / audioCtx.sampleRate) * (1.0 + 0.012 * err);
-        for (let i = 0; i < outL.length; i++) {
-          av = (fbWr - fbRd) & 16383;
-          if (av >= 2) {
-            const i0 = fbRd, i1 = (fbRd + 1) & 16383;
-            const sL = (fbRingL[i0] + (fbRingL[i1] - fbRingL[i0]) * fbFrac) * vol;
-            const sR = (fbRingR[i0] + (fbRingR[i1] - fbRingR[i0]) * fbFrac) * vol;
-            fbLastL = sL; fbLastR = sR;
-            outL[i] = sL; outR[i] = sR;
-            fbFrac += step;
-            const adv = Math.floor(fbFrac);
-            if (adv > 0) {
-              fbRd = (fbRd + Math.min(adv, av - 1)) & 16383;
-              fbFrac -= adv;
-            }
-          } else {
-            fbPrimed = false;
-            fbLastL *= 0.992; fbLastR *= 0.992;
-            outL[i] = fbLastL; outR[i] = fbLastR;
-          }
+        for (let i = 0; i < oL.length; i++) {
+          if (fbRd !== fbWr) { fbLL = oL[i] = fbL[fbRd]; fbLR = oR[i] = fbR[fbRd]; fbRd = (fbRd + 1) & 16383; }
+          else { fbPrimed = false; fbLL *= 0.992; fbLR *= 0.992; oL[i] = fbLL; oR[i] = fbLR; }
         }
+        audioRingFill = (fbWr - fbRd) & 16383;
       };
       audioFallbackNode.connect(audioCtx.destination);
     }
     function unlockAudio() {
-      if (typeof app.audio_drain !== 'function') return;
+      if (typeof app.audio_drain_f32 !== 'function') return;
       if (!audioCtx) {
         const AC = window.AudioContext || window.webkitAudioContext;
         if (!AC) return;
-        audioSrcRate = Number(app.audio_sample_rate(state)) || 44100;
         try { audioCtx = new AC({ latencyHint: 'interactive' }); } catch (_) { audioCtx = new AC(); }
+        if (typeof app.audio_set_host_rate === 'function') app.audio_set_host_rate(state, Math.round(audioCtx.sampleRate || 48000));
         if (audioCtx.audioWorklet && typeof AudioWorkletNode === 'function' && !audioWorkletStarting) {
           audioWorkletStarting = true;
           const blobUrl = URL.createObjectURL(new Blob([AUDIO_WORKLET_SRC], { type: 'application/javascript' }));
@@ -1084,43 +741,33 @@ registerProcessor('nostalgia-audio', NostalgiaAudioProcessor);
             URL.revokeObjectURL(blobUrl);
             if (!audioCtx) return;
             audioWorkletNode = new AudioWorkletNode(audioCtx, 'nostalgia-audio', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
+            audioWorkletNode.port.onmessage = function (ev) { if (typeof ev.data === 'number') audioRingFill = ev.data; };
             audioWorkletNode.connect(audioCtx.destination);
-          }).catch(function () {
-            URL.revokeObjectURL(blobUrl);
-            startFallbackAudio();
-          });
-        } else {
-          startFallbackAudio();
-        }
+          }).catch(function () { URL.revokeObjectURL(blobUrl); startFallbackAudio(); });
+        } else { startFallbackAudio(); }
       }
       if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume().catch(function () {});
     }
-    function pumpAudio(discard) {
-      if (typeof app.audio_drain !== 'function') return;
-      const frames = Number(app.audio_drain(state));
-      if (frames <= 0 || !audioCtx || discard) return;
-      const sr = Number(app.audio_sample_rate(state)) || audioSrcRate;
-      audioSrcRate = sr;
-      const vol = (typeof app.get_volume === 'function' ? Number(app.get_volume(state)) : 200) / 255.0;
-      const src = new Int16Array(app.memory.buffer, Number(app.audio_buf_ptr(state)), frames * 2);
+    function pumpAudio() {
+      if (typeof app.audio_drain_f32 !== 'function') return;
+      const frames = Number(app.audio_drain_f32(state, audioRingFill >>> 0));
+      if (frames <= 0 || !audioCtx) return;
+      const src = new Float32Array(app.memory.buffer, Number(app.audio_f32_ptr(state)), frames * 2);
       if (audioWorkletNode) {
-        const copy = new Int16Array(src);
-        audioWorkletNode.port.postMessage({ pcm: copy, srcRate: sr, vol: vol }, [copy.buffer]);
+        const copy = new Float32Array(src);
+        audioWorkletNode.port.postMessage({ f32: copy }, [copy.buffer]);
       } else if (audioFallbackNode) {
         for (let i = 0; i < frames; i++) {
-          const nextWr = (fbWr + 1) & 16383;
-          if (nextWr === fbRd) fbRd = (fbRd + 1) & 16383;
-          fbRingL[fbWr] = src[i * 2] * (1.0 / 32768.0);
-          fbRingR[fbWr] = src[i * 2 + 1] * (1.0 / 32768.0);
-          fbWr = nextWr;
+          const nw = (fbWr + 1) & 16383;
+          if (nw === fbRd) fbRd = (fbRd + 1) & 16383;
+          fbL[fbWr] = src[i * 2]; fbR[fbWr] = src[i * 2 + 1]; fbWr = nw;
         }
       }
     }
 
-    // --- BroadcastChannel Raw Link Cable Bridge ---
-    let linkChan = null, linkId = Math.floor(Math.random() * 0x7fffffff);
+    // --- BroadcastChannel Link Cable Bridge ---
+    let linkChan = null, linkId = Math.floor(Math.random() * 0x7fffffff), lastLinkBeacon = 0;
     const linkPeers = {};
-    let lastLinkBeacon = 0;
     function toggleLink(enable) {
       if (!enable) {
         if (linkChan) { linkChan.close(); linkChan = null; }
@@ -1129,10 +776,8 @@ registerProcessor('nostalgia-audio', NostalgiaAudioProcessor);
         if (typeof app.host_notify === 'function') app.host_notify(state, 8, 0);
         return;
       }
-      if (typeof BroadcastChannel !== 'function') return;
-      if (linkChan) return;
-      const isGbcLink = typeof app.link_deliver_rx === 'function';
-      linkChan = new BroadcastChannel(isGbcLink ? 'nostalgia-gbc-link-v1' : 'nostalgia-gba-link-v1');
+      if (typeof BroadcastChannel !== 'function' || linkChan) return;
+      linkChan = new BroadcastChannel(typeof app.link_deliver_rx === 'function' ? 'nostalgia-gbc-link-v1' : 'nostalgia-gba-link-v1');
       linkChan.onmessage = function (ev) {
         const m = ev.data;
         if (!m || m.from === linkId) return;
@@ -1146,9 +791,7 @@ registerProcessor('nostalgia-audio', NostalgiaAudioProcessor);
       if (typeof app.host_notify === 'function') app.host_notify(state, 8, 1);
     }
     function myLinkSlot() {
-      const ids = Object.keys(linkPeers).map(Number);
-      ids.push(linkId);
-      ids.sort(function (a, b) { return a - b; });
+      const ids = Object.keys(linkPeers).map(Number); ids.push(linkId); ids.sort(function (a, b) { return a - b; });
       return Math.min(3, ids.indexOf(linkId));
     }
     function pumpLink(now) {
@@ -1167,13 +810,12 @@ registerProcessor('nostalgia-audio', NostalgiaAudioProcessor);
       }
     }
 
-    // --- Gamepad + Analog Axes + Rumble Bridge ---
+    // --- Gamepad Syscall Bridge ---
     let lastRumble = 0;
     function quantAxisI8(v) {
       const n = Number(v) || 0;
       if (Math.abs(n) < 0.12) return 0;
-      const s = (Math.abs(n) - 0.12) / 0.88;
-      return Math.max(-127, Math.min(127, Math.round(Math.sign(n) * Math.min(1, s) * 127)));
+      return Math.max(-127, Math.min(127, Math.round(Math.sign(n) * Math.min(1, (Math.abs(n) - 0.12) / 0.88) * 127)));
     }
     function quantTrigU8(btn) {
       if (!btn) return 0;
@@ -1191,61 +833,33 @@ registerProcessor('nostalgia-audio', NostalgiaAudioProcessor);
         if (typeof app.set_gamepad_mask === 'function') app.set_gamepad_mask(state, 0);
         return;
       }
-      const b = pad.buttons || [];
-      const ax = pad.axes || [];
+      const b = pad.buttons || [], ax = pad.axes || [];
       let rawButtons = 0;
-      const bCount = Math.min(17, b.length);
-      for (let i = 0; i < bCount; i++) {
-        if (b[i] && (b[i].pressed || b[i].value > 0.5)) rawButtons |= (1 << i);
-      }
-      const lx = quantAxisI8(ax[0]), ly = quantAxisI8(ax[1]);
-      const rx = quantAxisI8(ax[2]), ry = quantAxisI8(ax[3]);
-      const lt = quantTrigU8(b[6]), rt = quantTrigU8(b[7]);
+      for (let i = 0, bc = Math.min(17, b.length); i < bc; i++) { if (b[i] && (b[i].pressed || b[i].value > 0.5)) rawButtons |= (1 << i); }
       if (typeof app.set_gamepad_raw === 'function') {
-        app.set_gamepad_raw(state, 1, rawButtons, lx, ly, rx, ry, lt, rt);
-      } else if (typeof app.set_gamepad_mask === 'function') {
-        let m = 0;
-        if (b[0] && b[0].pressed) m |= 1;
-        if (b[1] && b[1].pressed) m |= 2;
-        if (b[8] && b[8].pressed) m |= 4;
-        if (b[9] && b[9].pressed) m |= 8;
-        if ((b[15] && b[15].pressed) || ax[0] > 0.4) m |= 16;
-        if ((b[14] && b[14].pressed) || ax[0] < -0.4) m |= 32;
-        if ((b[12] && b[12].pressed) || ax[1] < -0.4) m |= 64;
-        if ((b[13] && b[13].pressed) || ax[1] > 0.4) m |= 128;
-        if (b[5] && b[5].pressed) m |= 256;
-        if (b[4] && b[4].pressed) m |= 512;
-        app.set_gamepad_mask(state, m);
+        app.set_gamepad_raw(state, 1, rawButtons, quantAxisI8(ax[0]), quantAxisI8(ax[1]), quantAxisI8(ax[2]), quantAxisI8(ax[3]), quantTrigU8(b[6]), quantTrigU8(b[7]));
       }
       if (typeof app.get_rumble_active === 'function' && pad.vibrationActuator && pad.vibrationActuator.playEffect) {
         const rum = Number(app.get_rumble_active(state));
-        if (rum && !lastRumble) {
-          pad.vibrationActuator.playEffect('dual-rumble', { duration: 120, strongMagnitude: 0.65, weakMagnitude: 0.45 }).catch(function () {});
-        }
+        if (rum && !lastRumble) pad.vibrationActuator.playEffect('dual-rumble', { duration: 120, strongMagnitude: 0.65, weakMagnitude: 0.45 }).catch(function () {});
         lastRumble = rum;
       }
     }
 
     // --- Opaque Rewind Ring + Wasm Syscall Dispatcher ---
-    const rewindRing = [];
-    const REWIND_MAX = 90;
+    const rewindRing = [], REWIND_MAX = 90;
     function triggerDownload(bytes, filename) {
       const url = URL.createObjectURL(new Blob([bytes], { type: 'application/octet-stream' }));
-      const a = document.createElement('a');
-      a.href = url; a.download = filename;
+      const a = document.createElement('a'); a.href = url; a.download = filename;
       document.body.appendChild(a); a.click(); a.remove();
       setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
     }
     function pollHostActions() {
-      // Export file download (3MF / Gerber ZIP).
       if (typeof app.export_len === 'function') {
         const elen = Number(app.export_len(state));
         if (elen > 0) {
           const data = new Uint8Array(app.memory.buffer, Number(app.export_ptr(state)), elen).slice();
-          const nlen = Number(app.export_name_len(state));
-          const nbytes = new Uint8Array(app.memory.buffer, Number(app.export_name_ptr(state)), nlen);
-          let fname = 'export.bin';
-          try { fname = new TextDecoder().decode(nbytes); } catch (_) {}
+          const fname = textDec.decode(new Uint8Array(app.memory.buffer, Number(app.export_name_ptr(state)), Number(app.export_name_len(state)))) || 'export.bin';
           app.export_clear(state);
           triggerDownload(data, fname);
         }
@@ -1254,30 +868,24 @@ registerProcessor('nostalgia-audio', NostalgiaAudioProcessor);
       for (let guard = 0; guard < 8; guard++) {
         const act = Number(app.host_poll_action(state));
         if (act === 0) break;
-        if (act === 1) { pendingPickerMode = 'rom'; fileInput.accept = '.gba,.gb,.gbc,.nes,.sfc,.smc,.z64,.v64,.n64,.cue,.bin,.chd,.sbi,.iso,.exe,.psx,.gcm,.rvz,.dol,.wbfs,.cdi,.gdi,.xbe,.zip'; fileInput.click(); }
-        else if (act === 2) { pendingPickerMode = 'bios'; fileInput.accept = '.bin,.bios,.rom'; fileInput.click(); }
-        else if (act === 3) { pendingPickerMode = 'sav'; fileInput.accept = '.sav,.srm,.eep,.fla,.mcr,.mcd,.mpk'; fileInput.click(); }
+        if (act === 1) { pendingPickerMode = 1; fileInput.accept = '.gba,.gb,.gbc,.nes,.sfc,.smc,.z64,.v64,.n64,.cue,.bin,.chd,.sbi,.iso,.exe,.psx,.gcm,.rvz,.dol,.wbfs,.cdi,.gdi,.xbe,.zip'; fileInput.click(); }
+        else if (act === 2) { pendingPickerMode = 2; fileInput.accept = '.bin,.bios,.rom'; fileInput.click(); }
+        else if (act === 3) { pendingPickerMode = 3; fileInput.accept = '.sav,.srm,.eep,.fla,.mcr,.mcd,.mpk'; fileInput.click(); }
         else if (act === 4 && typeof app.save_ram_ptr === 'function') {
           const n = Number(app.save_ram_len(state));
-          const fname = (typeof app.l2_kind === 'function' && Number(app.l2_kind(state)) === 1 && n === 131072) ? 'memcard1.mcr' : 'nostalgia.sav';
-          if (n > 0) triggerDownload(new Uint8Array(app.memory.buffer, Number(app.save_ram_ptr(state)), n).slice(), fname);
+          if (n > 0) triggerDownload(new Uint8Array(app.memory.buffer, Number(app.save_ram_ptr(state)), n).slice(), n === 131072 ? 'memcard1.mcr' : 'nostalgia.sav');
         }
         else if (act === 5 && typeof app.save_state === 'function') {
           const n = Number(app.save_state(state));
           if (n > 0 && typeof app.state_buf_ptr === 'function') {
-            const snap = new Uint8Array(app.memory.buffer, Number(app.state_buf_ptr(state)), n).slice();
-            const key = 'qs:' + (typeof app.rom_id_hash === 'function' ? Number(app.rom_id_hash(state)) : 0);
-            idbPut(key, snap).then(function (ok) {
+            idbPut(omegaQsKey(), new Uint8Array(app.memory.buffer, Number(app.state_buf_ptr(state)), n).slice()).then(function (ok) {
               if (typeof app.host_notify === 'function') app.host_notify(state, 5, ok ? 1 : 0);
             });
-          } else if (typeof app.host_notify === 'function') {
-            app.host_notify(state, 5, n > 0 ? 1 : 0);
-          }
+          } else if (typeof app.host_notify === 'function') { app.host_notify(state, 5, n > 0 ? 1 : 0); }
         }
         else if (act === 6 && typeof app.load_state === 'function') {
           if (typeof app.state_buf_ptr === 'function') {
-            const key = 'qs:' + (typeof app.rom_id_hash === 'function' ? Number(app.rom_id_hash(state)) : 0);
-            idbGet(key).then(function (snap) {
+            idbGet(omegaQsKey()).then(function (snap) {
               let ok = 0;
               if (snap && snap.length > 0 && snap.length <= Number(app.state_buf_cap(state))) {
                 new Uint8Array(app.memory.buffer, Number(app.state_buf_ptr(state)), snap.length).set(snap);
@@ -1290,45 +898,31 @@ registerProcessor('nostalgia-audio', NostalgiaAudioProcessor);
             if (typeof app.host_notify === 'function') app.host_notify(state, 6, ok);
           }
         }
-        else if (act === 7) { idbDel(biosStorageKey()); }
-        else if (act === 8) { toggleLink(true); }
-        else if (act === 14) { toggleLink(false); }
+        else if (act === 7) idbDel(biosStorageKey());
+        else if (act === 8) toggleLink(true);
+        else if (act === 14) toggleLink(false);
         else if (act === 9 && typeof app.save_state === 'function') {
           const n = Number(app.save_state(state));
-          if (n > 0) {
+          if (n > 0 && typeof app.state_buf_ptr === 'function') {
             rewindRing.push(new Uint8Array(app.memory.buffer, Number(app.state_buf_ptr(state)), n).slice());
             if (rewindRing.length > REWIND_MAX) rewindRing.shift();
           }
         }
         else if (act === 10 && typeof app.load_state === 'function') {
           const snap = rewindRing.pop();
-          if (snap && snap.length > 0) {
+          if (snap && snap.length > 0 && typeof app.state_buf_ptr === 'function') {
             new Uint8Array(app.memory.buffer, Number(app.state_buf_ptr(state)), snap.length).set(snap);
             app.load_state(state, snap.length);
             if (typeof app.host_notify === 'function') app.host_notify(state, 10, rewindRing.length);
-          } else if (typeof app.host_notify === 'function') {
-            app.host_notify(state, 10, 0);
-          }
+          } else if (typeof app.host_notify === 'function') { app.host_notify(state, 10, 0); }
         }
         else if (act === 11 && typeof app.save_ram_ptr === 'function') {
           const n = Number(app.save_ram_len(state));
-          if (n > 0) {
-            const key = 'sram:' + (typeof app.rom_id_hash === 'function' ? Number(app.rom_id_hash(state)) : 0);
-            idbPut(key, new Uint8Array(app.memory.buffer, Number(app.save_ram_ptr(state)), n).slice());
-          }
+          if (n > 0) idbPut('sram:' + (typeof app.rom_id_hash === 'function' ? Number(app.rom_id_hash(state)) : 0), new Uint8Array(app.memory.buffer, Number(app.save_ram_ptr(state)), n).slice());
         }
-        else if (act === 15) {
-          window.open('https://github.com/CathedralOS/Omega', '_blank', 'noopener,noreferrer');
-        }
-        else if (act === 16 && typeof app.keymap_buf_ptr === 'function') {
-          const blob = new Uint8Array(app.memory.buffer, Number(app.keymap_buf_ptr(state)), 64).slice();
-          idbPut(keymapStorageKey(), blob);
-        }
-        else if (act === 19) {
-          pendingPickerMode = 'swap';
-          fileInput.accept = '.cue,.bin,.chd,.sbi,.iso,.gcm,.rvz,.wbfs';
-          fileInput.click();
-        }
+        else if (act === 15) window.open('https://github.com/CathedralOS/Omega', '_blank', 'noopener,noreferrer');
+        else if (act === 16 && typeof app.keymap_buf_ptr === 'function') idbPut(keymapStorageKey(), new Uint8Array(app.memory.buffer, Number(app.keymap_buf_ptr(state)), 64).slice());
+        else if (act === 19) { pendingPickerMode = 4; fileInput.accept = '.cue,.bin,.chd,.sbi,.iso,.gcm,.rvz,.wbfs'; fileInput.click(); }
       }
     }
 
@@ -1339,60 +933,36 @@ registerProcessor('nostalgia-audio', NostalgiaAudioProcessor);
       guiCount: function () { return typeof app.gui_count === 'function' ? Number(app.gui_count(state)) : 0; },
       hasGlass: function () { return typeof app.gui_has_glass === 'function' ? (Number(app.gui_has_glass(state)) !== 0) : false; },
       audioBackend: function () { return audioWorkletNode ? 'audioworklet' : (audioFallbackNode ? 'scriptprocessor' : 'idle'); },
-      isFastForward: function () { return ffHeld; },
       setFastForward: function (on) {
-        ffHeld = !!on;
-        if (ffHeld && typeof app.key === 'function') app.key(state, 192, 0);
-        else if (!ffHeld && typeof app.key_up === 'function') app.key_up(state, 192);
+        if (on && typeof app.key === 'function') app.key(state, 192, 0);
+        else if (!on && typeof app.key_up === 'function') app.key_up(state, 192);
       }
     };
     restoreBiosFromIdb();
     restoreSramFromIdb();
     restoreKeymapFromIdb();
 
+    // --- Dumb rAF Trampoline (100% of pacing, PAL/NTSC cadence, ~ turbo, and Fast Boot live in Omega) ---
     const reducedMotionMq = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
     let lastTs = performance.now();
-    let frameAccMs = 0;
     function stepCoreOnce(stepDtMs, reducedFlag) {
-      if (typeof app.tick_dt_disc === 'function') {
-        app.tick_dt_disc(state, discArenaPtr, stepDtMs, reducedFlag);
-      } else if (typeof app.tick_dt === 'function') {
-        app.tick_dt(state, stepDtMs, reducedFlag);
-      } else if (typeof app.tick === 'function') {
-        app.tick(state);
-      }
+      if (typeof app.tick_dt_disc === 'function') app.tick_dt_disc(state, discArenaPtr, stepDtMs, reducedFlag);
+      else if (typeof app.tick_dt === 'function') app.tick_dt(state, stepDtMs, reducedFlag);
+      else if (typeof app.tick === 'function') app.tick(state);
     }
     function frame(now) {
-      const dtMs = Math.min(50, Math.max(0.5, now - lastTs));
+      const dtMs = now - lastTs;
       lastTs = now;
       const reducedFlag = (reducedMotionMq && reducedMotionMq.matches) ? 1 : 0;
       pollGamepad();
-      const fpsX100 = typeof app.target_fps_x100 === 'function' ? Number(app.target_fps_x100(state)) : 5994;
-      const targetStepMs = (fpsX100 >= 2000 && fpsX100 <= 12000) ? (100000.0 / fpsX100) : (100000.0 / 5994.0);
-      const fastBooting = typeof app.is_fast_booting === 'function' && Number(app.is_fast_booting(state)) !== 0;
-      const inTurbo = ffHeld || fastBooting;
-      if (inTurbo && !wasTurbo) flushAudioRing();
-      wasTurbo = inTurbo;
-      if (inTurbo) {
-        frameAccMs = 0;
-        const maxSteps = fastBooting ? 20 : 6;
-        const budgetMs = fastBooting ? 12.0 : 10.0;
-        const t0 = performance.now();
-        for (let s = 0; s < maxSteps; s++) {
-          stepCoreOnce(targetStepMs, reducedFlag);
-          pumpAudio(true);
-          if (fastBooting && Number(app.is_fast_booting(state)) === 0) break;
-          if (performance.now() - t0 >= budgetMs) break;
-        }
-      } else {
-        frameAccMs = Math.min(frameAccMs + dtMs, targetStepMs * 2.5);
-        let stepped = 0;
-        while (frameAccMs >= targetStepMs && stepped < 2) {
-          stepCoreOnce(targetStepMs, reducedFlag);
-          pumpAudio(false);
-          frameAccMs -= targetStepMs;
-          stepped++;
-        }
+      const steps = typeof app.plan_frame_steps === 'function' ? Number(app.plan_frame_steps(state, dtMs)) : 1;
+      if (typeof app.consume_audio_flush === 'function' && Number(app.consume_audio_flush(state)) !== 0) flushAudioRing();
+      const stepDt = steps > 1 ? 16.6667 : Math.min(50, Math.max(0.5, dtMs));
+      const t0 = performance.now();
+      for (let s = 0; s < steps; s++) {
+        stepCoreOnce(stepDt, reducedFlag);
+        pumpAudio();
+        if (steps > 2 && performance.now() - t0 >= 12.0) break;
       }
       pumpLink(now);
       pollHostActions();
@@ -1401,8 +971,7 @@ registerProcessor('nostalgia-audio', NostalgiaAudioProcessor);
         gpu.render(app, state, pixelsPtr, curLogicalW, curLogicalH, dirtyMask, activeCanvas.width, activeCanvas.height, curDpr);
       } else if (ctx2d && dirtyMask !== 0) {
         if (!img2d || img2d.width !== curLogicalW || img2d.height !== curLogicalH) {
-          activeCanvas.width = curLogicalW;
-          activeCanvas.height = curLogicalH;
+          activeCanvas.width = curLogicalW; activeCanvas.height = curLogicalH;
           img2d = ctx2d.createImageData(curLogicalW, curLogicalH);
         }
         img2d.data.set(new Uint8Array(app.memory.buffer, pixelsPtr, curLogicalW * curLogicalH * 4));

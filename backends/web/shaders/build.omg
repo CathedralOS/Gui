@@ -1,0 +1,6 @@
+// Freestanding pure-Omega WebGPU/WebGL2 shader sources for Gui GUI2.
+machine build(
+    builder: @mutable BuildPlan
+) {
+    builder.product = BuildProduct::Package { name: "gui_web_shaders" };
+}
