@@ -66,69 +66,69 @@ public data Theme [copy] {
 }
 
 public machine rgba(
-    r: u32,
-    g: u32,
-    b: u32,
-    a: u32
+    red: u32,
+    green: u32,
+    blue: u32,
+    alpha: u32
 ) -> u32 {
-    ((r & 255u32) << 24u32) | ((g & 255u32) << 16u32) | ((b & 255u32) << 8u32) | (a & 255u32)
+    ((red & 255u32) << 24u32) | ((green & 255u32) << 16u32) | ((blue & 255u32) << 8u32) | (alpha & 255u32)
 }
 
 public machine with_alpha(
     color: u32,
-    a: u32
+    alpha: u32
 ) -> u32 {
-    (color & 0xFFFF_FF00u32) | (a & 255u32)
+    (color & 0xFFFF_FF00u32) | (alpha & 255u32)
 }
 
 public machine scale_alpha(
     color: u32,
     factor: f32
 ) -> u32 {
-    let a0: u32 = color & 255u32;
-    let f: f32 = |geo|::clamp_f32(factor, 0.0f32, 1.0f32);
-    let a1: i32 = |geo|::f32_to_i32(|geo|::u32_to_f32(a0) * f + 0.5f32);
-    let a_clamped: u32 = |cv|::narrow_i32_to_u32_saturating(|geo|::clamp_i32(a1, 0, 255));
-    (color & 0xFFFF_FF00u32) | a_clamped
+    let original_alpha: u32 = color & 255u32;
+    let opacity: f32 = |geo|::clamp_f32(factor, 0.0f32, 1.0f32);
+    let rounded_alpha: i32 = |geo|::f32_to_i32(|geo|::u32_to_f32(original_alpha) * opacity + 0.5f32);
+    let clamped_alpha: u32 = |cv|::narrow_i32_to_u32_saturating(|geo|::clamp_i32(rounded_alpha, 0, 255));
+    (color & 0xFFFF_FF00u32) | clamped_alpha
 }
 
 public machine lerp_rgba(
-    c0: u32,
-    c1: u32,
-    raw_t: f32
+    start_color: u32,
+    end_color: u32,
+    fraction: f32
 ) -> u32 {
-    let t: f32 = |geo|::clamp_f32(raw_t, 0.0f32, 1.0f32);
-    let inv: f32 = 1.0f32 - t;
-    let r: i32 = |geo|::f32_to_i32(|geo|::u32_to_f32((c0 >> 24u32) & 255u32) * inv + |geo|::u32_to_f32((c1 >> 24u32) & 255u32) * t + 0.5f32);
-    let g: i32 = |geo|::f32_to_i32(|geo|::u32_to_f32((c0 >> 16u32) & 255u32) * inv + |geo|::u32_to_f32((c1 >> 16u32) & 255u32) * t + 0.5f32);
-    let b: i32 = |geo|::f32_to_i32(|geo|::u32_to_f32((c0 >> 8u32) & 255u32) * inv + |geo|::u32_to_f32((c1 >> 8u32) & 255u32) * t + 0.5f32);
-    let a: i32 = |geo|::f32_to_i32(|geo|::u32_to_f32(c0 & 255u32) * inv + |geo|::u32_to_f32(c1 & 255u32) * t + 0.5f32);
+    let weight: f32 = |geo|::clamp_f32(fraction, 0.0f32, 1.0f32);
+    let inverse_weight: f32 = 1.0f32 - weight;
+    let red: i32 = |geo|::f32_to_i32(|geo|::u32_to_f32((start_color >> 24u32) & 255u32) * inverse_weight + |geo|::u32_to_f32((end_color >> 24u32) & 255u32) * weight + 0.5f32);
+    let green: i32 = |geo|::f32_to_i32(|geo|::u32_to_f32((start_color >> 16u32) & 255u32) * inverse_weight + |geo|::u32_to_f32((end_color >> 16u32) & 255u32) * weight + 0.5f32);
+    let blue: i32 = |geo|::f32_to_i32(|geo|::u32_to_f32((start_color >> 8u32) & 255u32) * inverse_weight + |geo|::u32_to_f32((end_color >> 8u32) & 255u32) * weight + 0.5f32);
+    let alpha: i32 = |geo|::f32_to_i32(|geo|::u32_to_f32(start_color & 255u32) * inverse_weight + |geo|::u32_to_f32(end_color & 255u32) * weight + 0.5f32);
     rgba(
-        |cv|::narrow_i32_to_u32_saturating(|geo|::clamp_i32(r, 0, 255)),
-        |cv|::narrow_i32_to_u32_saturating(|geo|::clamp_i32(g, 0, 255)),
-        |cv|::narrow_i32_to_u32_saturating(|geo|::clamp_i32(b, 0, 255)),
-        |cv|::narrow_i32_to_u32_saturating(|geo|::clamp_i32(a, 0, 255))
+        |cv|::narrow_i32_to_u32_saturating(|geo|::clamp_i32(red, 0, 255)),
+        |cv|::narrow_i32_to_u32_saturating(|geo|::clamp_i32(green, 0, 255)),
+        |cv|::narrow_i32_to_u32_saturating(|geo|::clamp_i32(blue, 0, 255)),
+        |cv|::narrow_i32_to_u32_saturating(|geo|::clamp_i32(alpha, 0, 255))
     )
 }
 
 public machine radii_all(
-    r: f32
+    radius: f32
 ) -> Radii {
-    let c: f32 = match r > 0.0f32 {
-        true -> r,
+    let clamped_radius: f32 = match radius > 0.0f32 {
+        true -> radius,
         false -> 0.0f32
     };
-    Radii { tl: c, tr: c, br: c, bl: c }
+    Radii { tl: clamped_radius, tr: clamped_radius, br: clamped_radius, bl: clamped_radius }
 }
 
 public machine radii_top(
-    r: f32
+    radius: f32
 ) -> Radii {
-    let c: f32 = match r > 0.0f32 {
-        true -> r,
+    let clamped_radius: f32 = match radius > 0.0f32 {
+        true -> radius,
         false -> 0.0f32
     };
-    Radii { tl: c, tr: c, br: 0.0f32, bl: 0.0f32 }
+    Radii { tl: clamped_radius, tr: clamped_radius, br: 0.0f32, bl: 0.0f32 }
 }
 
 public machine solid_box(

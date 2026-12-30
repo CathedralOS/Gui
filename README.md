@@ -100,11 +100,15 @@ Use `{gui}/damage.omg` with a caller-owned slice of rectangles. Start each repai
 
 ## Verification
 
-Run the positive test program, then check the expected ownership error from the negative fixture.
+The root API uses [tests](tests/main.omg). The separate [GUI2 suite](gui2_tests/main.omg) exercises core, scene and the software backend with sibling Vector and Scribe checkouts. Keep these test packages separate so their Omega source roots do not overlap.
+
+Run both positive test programs, then check the expected ownership error from the negative fixture.
 
 ```sh
 omega build --offline --build-dir build/core tests/build.omg
 build/core/gui_tests
+omega build --offline --build-dir build/gui2 gui2_tests/build.omg
+build/gui2/gui2_tests
 omega build --offline --build-dir build/negative tests-negative/build.omg
 ```
 
