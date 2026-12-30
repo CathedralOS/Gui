@@ -11,6 +11,7 @@
 <input id="f" type="file" multiple>
 <script id="module" type="application/wasm">
 </script>
+<script id="default-bios" type="application/octet-stream"></script>
 <script>
 // CathedralOS/Gui Zero-DOM Wasm Bootloader.
 // Zero HTML controls, zero CSS HUDs, zero UI layout/state in JS.
@@ -557,6 +558,18 @@
       }
     })();
     app.boot(state);
+    (function loadEmbeddedDefaultBios() {
+      const el = document.getElementById('default-bios');
+      if (!el || typeof app.default_bios_buf_ptr !== 'function' || typeof app.load_default_bios !== 'function') return;
+      const txt = (el.textContent || '').trim();
+      if (!txt) return;
+      const bytes = decodeBase64(txt);
+      const cap = typeof app.bios_buf_cap === 'function' ? Number(app.bios_buf_cap(state)) : bytes.length;
+      if (bytes.length > 0 && bytes.length <= cap) {
+        new Uint8Array(app.memory.buffer, Number(app.default_bios_buf_ptr(state)), bytes.length).set(bytes);
+        app.load_default_bios(state, bytes.length);
+      }
+    })();
 
     // GPU initialization: WebGPU -> WebGL 2 -> CPU 2D canvas.
     const qs = new URLSearchParams(location.search);
@@ -646,7 +659,7 @@
     window.addEventListener('keydown', function (e) {
       unlockAudio();
       const kc = e.keyCode || e.which || (e.key === 'Escape' ? 27 : (e.key === 'Tab' ? 9 : 0));
-      if (kc === 32 || (kc >= 37 && kc <= 40) || kc === 8 || kc === 9 || kc === 116 || kc === 120) e.preventDefault();
+      if (kc === 32 || (kc >= 37 && kc <= 40) || kc === 8 || kc === 9 || kc === 113 || kc === 116 || kc === 120) e.preventDefault();
       if (typeof app.key === 'function') app.key(state, kc, e.repeat ? 1 : 0);
       if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key && e.key.length === 1 && typeof app.key_char === 'function') {
         const ch = e.key.charCodeAt(0);
