@@ -451,6 +451,8 @@
     }
     syncRouteHash();
     window.addEventListener('hashchange', syncRouteHash);
+    const canaryVal = Number(new URLSearchParams(window.location.search).get('canary') || 0);
+    if (canaryVal > 0 && typeof app.load_canary === 'function') app.load_canary(state, canaryVal);
 
     // --- Drag & Drop / Media Syscall Bridge (classification & CUE parsing live in pure Omega) ---
     window.addEventListener('dragover', function (e) { e.preventDefault(); if (typeof app.set_drop_hover === 'function') app.set_drop_hover(state, 1); });
