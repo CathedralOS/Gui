@@ -4,7 +4,7 @@
 
 function gui2Shader(id) {
   const el = document.getElementById(id);
-  return el ? el.textContent : '';
+  return el ? el.textContent.trimStart() : '';
 }
 
 function createWebGPUGui2(device, format) {
