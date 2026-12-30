@@ -134,7 +134,7 @@
               run: function (enc, app, state, mem) {
                 const scale = Number(app.l2_scale(state));
                 const live = typeof app.l2_ready === 'function' ? Number(app.l2_ready(state)) : 1;
-                if (scale <= 0 || !live) {
+                if (!live) {
                   if (typeof app.set_l2_active === 'function') app.set_l2_active(state, 0);
                   if (scene3d && scene3d.setScreenRgbaBuffer) scene3d.setScreenRgbaBuffer(null, 0, 0);
                   return;
@@ -147,14 +147,15 @@
                 const mode24 = Number(app.l2_mode24(state));
                 const pgxpOn = typeof app.l2_pgxp === 'function' ? Number(app.l2_pgxp(state)) : 0;
                 const cmdWords = Number(app.l2_cmd_words(state));
-                const maxScale = (dw > 368 || dh > 240) ? Math.min(2, scale) : Math.min(4, scale);
+                const reqScale = scale <= 0 ? 1 : scale;
+                const maxScale = (dw > 368 || dh > 240) ? Math.min(2, reqScale) : Math.min(4, reqScale);
                 const effScale = Math.max(1, maxScale);
                 const outW = Math.min(1280, dw * effScale);
                 const outH = Math.min(960, dh * effScale);
                 const realScale = Math.max(1, Math.min(effScale, Math.floor(1280 / dw), Math.floor(960 / dh)));
                 const finW = dw * realScale, finH = dh * realScale;
                 device.queue.writeBuffer(vramBuf, 0, new Uint8Array(mem, Number(app.l2_vram_ptr(state)), 1048576));
-                if (realScale > 1 && mode24 === 0 && cmdWords > 0) {
+                if (scale > 1 && realScale > 1 && mode24 === 0 && cmdWords > 0) {
                   device.queue.writeBuffer(cmdsBuf, 0, new Uint32Array(mem, Number(app.l2_cmd_ptr(state)), Math.min(cmdWords, 65536)));
                 }
                 pWords[0] = dx; pWords[1] = dy; pWords[2] = dw; pWords[3] = dh;
@@ -164,7 +165,7 @@
                 cp.setPipeline(scanPso);
                 cp.setBindGroup(0, cBg);
                 cp.dispatchWorkgroups(Math.ceil(finW / 16), Math.ceil(finH / 16));
-                if (realScale > 1 && mode24 === 0 && cmdWords > 0) {
+                if (scale > 1 && realScale > 1 && mode24 === 0 && cmdWords > 0) {
                   cp.setPipeline(hdPso);
                   cp.setBindGroup(0, cBg);
                   cp.dispatchWorkgroups(Math.ceil(finW / 16), Math.ceil(finH / 16));
@@ -656,10 +657,32 @@
         if (typeof app.scroll === 'function') app.scroll(state, e.deltaY, e.deltaMode ? 1 : 0);
       }, { passive: false });
     }
+    let ffHeld = false;
+    let wasTurbo = false;
+    function isBackquoteEvent(e, kc) {
+      return e.code === 'Backquote' || kc === 192 || e.key === '`' || e.key === '~';
+    }
+    function flushAudioRing() {
+      if (audioWorkletNode) {
+        try { audioWorkletNode.port.postMessage({ flush: true }); } catch (_) {}
+      }
+      fbRd = 0; fbWr = 0; fbFrac = 0.0; fbPrimed = false;
+    }
+    window.addEventListener('blur', function () {
+      if (ffHeld) {
+        ffHeld = false;
+        if (typeof app.key_up === 'function') app.key_up(state, 192);
+      }
+    });
     window.addEventListener('keydown', function (e) {
       unlockAudio();
-      const kc = e.keyCode || e.which || (e.key === 'Escape' ? 27 : (e.key === 'Tab' ? 9 : 0));
-      if (kc === 32 || (kc >= 37 && kc <= 40) || kc === 8 || kc === 9 || kc === 113 || kc === 116 || kc === 120) e.preventDefault();
+      const kc = e.code === 'Backquote' ? 192 : (e.keyCode || e.which || (e.key === 'Escape' ? 27 : (e.key === 'Tab' ? 9 : 0)));
+      if (kc === 32 || (kc >= 37 && kc <= 40) || kc === 8 || kc === 9 || kc === 116 || kc === 120 || kc === 192) e.preventDefault();
+      if (isBackquoteEvent(e, kc)) {
+        if (typeof app.key === 'function') app.key(state, 192, e.repeat ? 1 : 0);
+        if (!e.ctrlKey && !e.metaKey && !e.altKey) ffHeld = true;
+        return;
+      }
       if (typeof app.key === 'function') app.key(state, kc, e.repeat ? 1 : 0);
       if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key && e.key.length === 1 && typeof app.key_char === 'function') {
         const ch = e.key.charCodeAt(0);
@@ -667,7 +690,8 @@
       }
     });
     window.addEventListener('keyup', function (e) {
-      const kc = e.keyCode || e.which || (e.key === 'Escape' ? 27 : (e.key === 'Tab' ? 9 : 0));
+      const kc = e.code === 'Backquote' ? 192 : (e.keyCode || e.which || (e.key === 'Escape' ? 27 : (e.key === 'Tab' ? 9 : 0)));
+      if (isBackquoteEvent(e, kc)) ffHeld = false;
       if (typeof app.key_up === 'function') app.key_up(state, kc);
     });
     function syncRouteHash() {
@@ -817,14 +841,20 @@
         const maxArena = typeof app.disc_arena_cap === 'function' ? Number(app.disc_arena_cap(state)) : 786432000;
         if (totalSize > 0 && totalSize <= maxArena) {
           const arenaPtr = ensureDiscArena(totalSize);
-          const CHUNK = 4 * 1024 * 1024;
+          const CHUNK = 32 * 1024 * 1024;
           let dstOff = 0;
           for (let i = 0; i < orderedFiles.length; i++) {
             const f = orderedFiles[i];
-            for (let off = 0; off < f.size; off += CHUNK) {
-              const chunk = new Uint8Array(await f.slice(off, Math.min(f.size, off + CHUNK)).arrayBuffer());
-              new Uint8Array(app.memory.buffer, arenaPtr + dstOff, chunk.length).set(chunk);
-              dstOff += chunk.length;
+            if (f.size <= CHUNK) {
+              const all = new Uint8Array(await f.arrayBuffer());
+              new Uint8Array(app.memory.buffer, arenaPtr + dstOff, all.length).set(all);
+              dstOff += all.length;
+            } else {
+              for (let off = 0; off < f.size; off += CHUNK) {
+                const chunk = new Uint8Array(await f.slice(off, Math.min(f.size, off + CHUNK)).arrayBuffer());
+                new Uint8Array(app.memory.buffer, arenaPtr + dstOff, chunk.length).set(chunk);
+                dstOff += chunk.length;
+              }
             }
           }
           if (typeof app.add_cue_track === 'function') {
@@ -898,46 +928,192 @@
       }
     }
 
-    // --- Web Audio Syscall Pump ---
-    let audioCtx = null, audioNode = null;
-    const audioRing = new Float32Array(16384);
-    let aRd = 0, aWr = 0;
+    // --- Off-Thread Web AudioWorklet Pump (Fractional Resampling + +/-1.2% DRC + Soft Underrun Fade) ---
+    let audioCtx = null, audioWorkletNode = null, audioFallbackNode = null, audioWorkletStarting = false;
+    let audioSrcRate = 44100;
+    const AUDIO_WORKLET_SRC = `
+class NostalgiaAudioProcessor extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.CAP = 16384;
+    this.MASK = 16383;
+    this.ringL = new Float32Array(this.CAP);
+    this.ringR = new Float32Array(this.CAP);
+    this.rd = 0;
+    this.wr = 0;
+    this.frac = 0.0;
+    this.srcRate = 44100;
+    this.vol = 0.8;
+    this.primed = false;
+    this.lastL = 0.0;
+    this.lastR = 0.0;
+    this.port.onmessage = (ev) => {
+      const m = ev.data;
+      if (!m) return;
+      if (m.srcRate > 0) this.srcRate = m.srcRate;
+      if (typeof m.vol === 'number') this.vol = m.vol;
+      if (m.flush) {
+        this.rd = this.wr = 0;
+        this.frac = 0.0;
+        this.primed = false;
+        return;
+      }
+      const pcm = m.pcm;
+      if (!pcm) return;
+      const frames = pcm.length >> 1;
+      for (let i = 0; i < frames; i++) {
+        const nextWr = (this.wr + 1) & this.MASK;
+        if (nextWr === this.rd) {
+          this.rd = (this.rd + 1) & this.MASK;
+        }
+        this.ringL[this.wr] = pcm[i * 2] * (1.0 / 32768.0);
+        this.ringR[this.wr] = pcm[i * 2 + 1] * (1.0 / 32768.0);
+        this.wr = nextWr;
+      }
+    };
+  }
+  avail() {
+    return (this.wr - this.rd) & this.MASK;
+  }
+  process(inputs, outputs) {
+    const out = outputs[0];
+    if (!out || out.length < 2) return true;
+    const outL = out[0], outR = out[1];
+    const targetFill = Math.max(512, Math.min(6144, Math.round(this.srcRate * 0.055)));
+    let av = this.avail();
+    if (!this.primed) {
+      if (av >= targetFill) {
+        this.primed = true;
+      } else {
+        for (let i = 0; i < outL.length; i++) {
+          this.lastL *= 0.992; this.lastR *= 0.992;
+          outL[i] = this.lastL; outR[i] = this.lastR;
+        }
+        return true;
+      }
+    }
+    const err = Math.max(-1.0, Math.min(1.0, (av - targetFill) / targetFill));
+    const step = (this.srcRate / sampleRate) * (1.0 + 0.012 * err);
+    const v = this.vol;
+    for (let i = 0; i < outL.length; i++) {
+      av = this.avail();
+      if (av >= 2) {
+        const i0 = this.rd;
+        const i1 = (this.rd + 1) & this.MASK;
+        const f = this.frac;
+        const sL = (this.ringL[i0] + (this.ringL[i1] - this.ringL[i0]) * f) * v;
+        const sR = (this.ringR[i0] + (this.ringR[i1] - this.ringR[i0]) * f) * v;
+        this.lastL = sL; this.lastR = sR;
+        outL[i] = sL; outR[i] = sR;
+        this.frac += step;
+        const adv = Math.floor(this.frac);
+        if (adv > 0) {
+          const take = Math.min(adv, av - 1);
+          this.rd = (this.rd + take) & this.MASK;
+          this.frac -= adv;
+        }
+      } else {
+        this.primed = false;
+        this.lastL *= 0.992; this.lastR *= 0.992;
+        outL[i] = this.lastL; outR[i] = this.lastR;
+      }
+    }
+    return true;
+  }
+}
+registerProcessor('nostalgia-audio', NostalgiaAudioProcessor);
+`;
+    const fbRingL = new Float32Array(16384);
+    const fbRingR = new Float32Array(16384);
+    let fbRd = 0, fbWr = 0, fbFrac = 0.0, fbPrimed = false, fbLastL = 0.0, fbLastR = 0.0;
+    function startFallbackAudio() {
+      if (!audioCtx || audioFallbackNode) return;
+      audioFallbackNode = audioCtx.createScriptProcessor(1024, 0, 2);
+      audioFallbackNode.onaudioprocess = function (ev) {
+        const outL = ev.outputBuffer.getChannelData(0);
+        const outR = ev.outputBuffer.getChannelData(1);
+        const vol = (typeof app.get_volume === 'function' ? Number(app.get_volume(state)) : 200) / 255.0;
+        const targetFill = Math.max(512, Math.min(6144, Math.round(audioSrcRate * 0.055)));
+        let av = (fbWr - fbRd) & 16383;
+        if (!fbPrimed) {
+          if (av >= targetFill) fbPrimed = true;
+          else {
+            for (let i = 0; i < outL.length; i++) {
+              fbLastL *= 0.992; fbLastR *= 0.992;
+              outL[i] = fbLastL; outR[i] = fbLastR;
+            }
+            return;
+          }
+        }
+        const err = Math.max(-1.0, Math.min(1.0, (av - targetFill) / targetFill));
+        const step = (audioSrcRate / audioCtx.sampleRate) * (1.0 + 0.012 * err);
+        for (let i = 0; i < outL.length; i++) {
+          av = (fbWr - fbRd) & 16383;
+          if (av >= 2) {
+            const i0 = fbRd, i1 = (fbRd + 1) & 16383;
+            const sL = (fbRingL[i0] + (fbRingL[i1] - fbRingL[i0]) * fbFrac) * vol;
+            const sR = (fbRingR[i0] + (fbRingR[i1] - fbRingR[i0]) * fbFrac) * vol;
+            fbLastL = sL; fbLastR = sR;
+            outL[i] = sL; outR[i] = sR;
+            fbFrac += step;
+            const adv = Math.floor(fbFrac);
+            if (adv > 0) {
+              fbRd = (fbRd + Math.min(adv, av - 1)) & 16383;
+              fbFrac -= adv;
+            }
+          } else {
+            fbPrimed = false;
+            fbLastL *= 0.992; fbLastR *= 0.992;
+            outL[i] = fbLastL; outR[i] = fbLastR;
+          }
+        }
+      };
+      audioFallbackNode.connect(audioCtx.destination);
+    }
     function unlockAudio() {
       if (typeof app.audio_drain !== 'function') return;
       if (!audioCtx) {
         const AC = window.AudioContext || window.webkitAudioContext;
         if (!AC) return;
-        audioCtx = new AC({ sampleRate: Number(app.audio_sample_rate(state)) || 32768 });
-        audioNode = audioCtx.createScriptProcessor(1024, 0, 2);
-        audioNode.onaudioprocess = function (ev) {
-          const outL = ev.outputBuffer.getChannelData(0);
-          const outR = ev.outputBuffer.getChannelData(1);
-          const vol = (typeof app.get_volume === 'function' ? Number(app.get_volume(state)) : 200) / 255.0;
-          for (let i = 0; i < outL.length; i++) {
-            if (aRd !== aWr) {
-              outL[i] = audioRing[aRd] * vol;
-              outR[i] = audioRing[aRd + 1] * vol;
-              aRd = (aRd + 2) & 16383;
-            } else {
-              outL[i] = 0; outR[i] = 0;
-            }
-          }
-        };
-        audioNode.connect(audioCtx.destination);
+        audioSrcRate = Number(app.audio_sample_rate(state)) || 44100;
+        try { audioCtx = new AC({ latencyHint: 'interactive' }); } catch (_) { audioCtx = new AC(); }
+        if (audioCtx.audioWorklet && typeof AudioWorkletNode === 'function' && !audioWorkletStarting) {
+          audioWorkletStarting = true;
+          const blobUrl = URL.createObjectURL(new Blob([AUDIO_WORKLET_SRC], { type: 'application/javascript' }));
+          audioCtx.audioWorklet.addModule(blobUrl).then(function () {
+            URL.revokeObjectURL(blobUrl);
+            if (!audioCtx) return;
+            audioWorkletNode = new AudioWorkletNode(audioCtx, 'nostalgia-audio', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
+            audioWorkletNode.connect(audioCtx.destination);
+          }).catch(function () {
+            URL.revokeObjectURL(blobUrl);
+            startFallbackAudio();
+          });
+        } else {
+          startFallbackAudio();
+        }
       }
-      if (audioCtx.state === 'suspended') audioCtx.resume().catch(function () {});
+      if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume().catch(function () {});
     }
-    function pumpAudio() {
+    function pumpAudio(discard) {
       if (typeof app.audio_drain !== 'function') return;
       const frames = Number(app.audio_drain(state));
-      if (frames <= 0 || !audioCtx) return;
+      if (frames <= 0 || !audioCtx || discard) return;
+      const sr = Number(app.audio_sample_rate(state)) || audioSrcRate;
+      audioSrcRate = sr;
+      const vol = (typeof app.get_volume === 'function' ? Number(app.get_volume(state)) : 200) / 255.0;
       const src = new Int16Array(app.memory.buffer, Number(app.audio_buf_ptr(state)), frames * 2);
-      for (let i = 0; i < frames * 2; i += 2) {
-        const nextWr = (aWr + 2) & 16383;
-        if (nextWr === aRd) break;
-        audioRing[aWr] = src[i] / 32768.0;
-        audioRing[aWr + 1] = src[i + 1] / 32768.0;
-        aWr = nextWr;
+      if (audioWorkletNode) {
+        const copy = new Int16Array(src);
+        audioWorkletNode.port.postMessage({ pcm: copy, srcRate: sr, vol: vol }, [copy.buffer]);
+      } else if (audioFallbackNode) {
+        for (let i = 0; i < frames; i++) {
+          const nextWr = (fbWr + 1) & 16383;
+          if (nextWr === fbRd) fbRd = (fbRd + 1) & 16383;
+          fbRingL[fbWr] = src[i * 2] * (1.0 / 32768.0);
+          fbRingR[fbWr] = src[i * 2 + 1] * (1.0 / 32768.0);
+          fbWr = nextWr;
+        }
       }
     }
 
@@ -1161,7 +1337,14 @@
       backend: function () { return gpu ? (gpu.backendCode === 3 ? 'webgl2' : 'webgpu') : 'cpu'; },
       logicalSize: function () { return { w: curLogicalW, h: curLogicalH, dpr: curDpr }; },
       guiCount: function () { return typeof app.gui_count === 'function' ? Number(app.gui_count(state)) : 0; },
-      hasGlass: function () { return typeof app.gui_has_glass === 'function' ? (Number(app.gui_has_glass(state)) !== 0) : false; }
+      hasGlass: function () { return typeof app.gui_has_glass === 'function' ? (Number(app.gui_has_glass(state)) !== 0) : false; },
+      audioBackend: function () { return audioWorkletNode ? 'audioworklet' : (audioFallbackNode ? 'scriptprocessor' : 'idle'); },
+      isFastForward: function () { return ffHeld; },
+      setFastForward: function (on) {
+        ffHeld = !!on;
+        if (ffHeld && typeof app.key === 'function') app.key(state, 192, 0);
+        else if (!ffHeld && typeof app.key_up === 'function') app.key_up(state, 192);
+      }
     };
     restoreBiosFromIdb();
     restoreSramFromIdb();
@@ -1169,18 +1352,48 @@
 
     const reducedMotionMq = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
     let lastTs = performance.now();
-    function frame(now) {
-      const dtMs = Math.min(50, Math.max(0.5, now - lastTs));
-      lastTs = now;
-      pollGamepad();
+    let frameAccMs = 0;
+    function stepCoreOnce(stepDtMs, reducedFlag) {
       if (typeof app.tick_dt_disc === 'function') {
-        app.tick_dt_disc(state, discArenaPtr, dtMs, (reducedMotionMq && reducedMotionMq.matches) ? 1 : 0);
+        app.tick_dt_disc(state, discArenaPtr, stepDtMs, reducedFlag);
       } else if (typeof app.tick_dt === 'function') {
-        app.tick_dt(state, dtMs, (reducedMotionMq && reducedMotionMq.matches) ? 1 : 0);
+        app.tick_dt(state, stepDtMs, reducedFlag);
       } else if (typeof app.tick === 'function') {
         app.tick(state);
       }
-      pumpAudio();
+    }
+    function frame(now) {
+      const dtMs = Math.min(50, Math.max(0.5, now - lastTs));
+      lastTs = now;
+      const reducedFlag = (reducedMotionMq && reducedMotionMq.matches) ? 1 : 0;
+      pollGamepad();
+      const fpsX100 = typeof app.target_fps_x100 === 'function' ? Number(app.target_fps_x100(state)) : 5994;
+      const targetStepMs = (fpsX100 >= 2000 && fpsX100 <= 12000) ? (100000.0 / fpsX100) : (100000.0 / 5994.0);
+      const fastBooting = typeof app.is_fast_booting === 'function' && Number(app.is_fast_booting(state)) !== 0;
+      const inTurbo = ffHeld || fastBooting;
+      if (inTurbo && !wasTurbo) flushAudioRing();
+      wasTurbo = inTurbo;
+      if (inTurbo) {
+        frameAccMs = 0;
+        const maxSteps = fastBooting ? 20 : 6;
+        const budgetMs = fastBooting ? 12.0 : 10.0;
+        const t0 = performance.now();
+        for (let s = 0; s < maxSteps; s++) {
+          stepCoreOnce(targetStepMs, reducedFlag);
+          pumpAudio(true);
+          if (fastBooting && Number(app.is_fast_booting(state)) === 0) break;
+          if (performance.now() - t0 >= budgetMs) break;
+        }
+      } else {
+        frameAccMs = Math.min(frameAccMs + dtMs, targetStepMs * 2.5);
+        let stepped = 0;
+        while (frameAccMs >= targetStepMs && stepped < 2) {
+          stepCoreOnce(targetStepMs, reducedFlag);
+          pumpAudio(false);
+          frameAccMs -= targetStepMs;
+          stepped++;
+        }
+      }
       pumpLink(now);
       pollHostActions();
       const dirtyMask = typeof app.paint === 'function' ? Number(app.paint(state, pixelsPtr)) : 0;
