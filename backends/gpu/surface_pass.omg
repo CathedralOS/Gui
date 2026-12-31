@@ -21,6 +21,8 @@ public data MetalSurfaceRenderer {
     blur_half: |gpu|::Texture;
     blur_quarter: |gpu|::Texture;
     inst_buf: |gpu|::Buffer;
+    inst_gen: u32;
+    inst_count: u32;
     atlas_w: u32;
     atlas_h: u32;
     atlas_gen: u32;
@@ -48,6 +50,8 @@ public machine open(
     );
     match ok {
         true -> {
+            r.inst_gen = 0u32;
+            r.inst_count = 0u32;
             r.atlas_w = 0u32;
             r.atlas_h = 0u32;
             r.atlas_gen = 0u32;
@@ -78,6 +82,8 @@ public machine close(
     _ = |resources|::destroy_texture(@mutable r.dummy_tex);
     _ = |resources|::destroy_texture(@mutable r.blur_half);
     _ = |resources|::destroy_texture(@mutable r.blur_quarter);
+    r.inst_gen = 0u32;
+    r.inst_count = 0u32;
     r.atlas_w = 0u32;
     r.atlas_h = 0u32;
     r.atlas_gen = 0u32;
@@ -308,45 +314,77 @@ public machine record_ui(
         n_words > words.length -> false,
         !sync_atlas(r, device, atlas, atlas_pixels) -> false,
         _ -> {
-            |resources|::destroy_buffer(@mutable r.inst_buf);
-            let created: bool8 = |resources|::create_buffer(device, @mutable r.inst_buf, @words[..n_words]);
-            match created {
-                false -> false,
+            let has_blur: f32 = match r.blur_ready && |gpu|::ready(@r.blur_half) {
+                true -> 1.0f32,
+                false -> 0.0f32
+            };
+            let vp_words: [u32; 4] = [
+                |float|::to_bits(|geo|::u32_to_f32(list.width)),
+                |float|::to_bits(|geo|::u32_to_f32(list.height)),
+                |float|::to_bits(|geo|::u32_to_f32(list.dpr_milli) * 0.001f32),
+                |float|::to_bits(has_blur)
+            ];
+            let blur_bind: @|gpu|::Texture = match r.blur_ready && |gpu|::ready(@r.blur_half) {
+                true -> @r.blur_half,
+                false -> @r.dummy_tex
+            };
+            let ext_bind: @|gpu|::Texture = match |gpu|::ready(ext_tex) {
+                true -> ext_tex,
+                false -> @r.dummy_tex
+            };
+            let pipe: @|gpu|::Pipeline = match use_msaa {
+                true -> @r.pipelines.uber_ui_msaa,
+                false -> @r.pipelines.uber_ui
+            };
+            match n_words <= 1024u64 {
                 true -> {
-                    let has_blur: f32 = match r.blur_ready && |gpu|::ready(@r.blur_half) {
-                        true -> 1.0f32,
-                        false -> 0.0f32
-                    };
-                    let vp_words: [u32; 4] = [
-                        |float|::to_bits(|geo|::u32_to_f32(list.width)),
-                        |float|::to_bits(|geo|::u32_to_f32(list.height)),
-                        |float|::to_bits(|geo|::u32_to_f32(list.dpr_milli) * 0.001f32),
-                        |float|::to_bits(has_blur)
-                    ];
-                    let blur_bind: @|gpu|::Texture = match r.blur_ready && |gpu|::ready(@r.blur_half) {
-                        true -> @r.blur_half,
-                        false -> @r.dummy_tex
-                    };
-                    let ext_bind: @|gpu|::Texture = match |gpu|::ready(ext_tex) {
-                        true -> ext_tex,
-                        false -> @r.dummy_tex
-                    };
-                    let pipe: @|gpu|::Pipeline = match use_msaa {
-                        true -> @r.pipelines.uber_ui_msaa,
-                        false -> @r.pipelines.uber_ui
-                    };
-                    let batch: [|commands|::Command; 9] = [
+                    // Fast path: <= 42 instances fit in 4 KiB inline Metal VertexWords (zero MTLBuffer alloc/destroy).
+                    let batch: [|commands|::Command; 7] = [
                         |commands|::Command::Pipeline { pipeline: pipe },
-                        |commands|::Command::Buffer { slot: 0u32, buffer: @r.inst_buf, offset: 0u64 },
-                        |commands|::Command::FragmentBuffer { slot: 0u32, buffer: @r.inst_buf, offset: 0u64 },
+                        |commands|::Command::VertexWords { slot: 0u32, words: @words[..n_words] },
                         |commands|::Command::VertexWords { slot: 1u32, words: @vp_words[..] },
-                        |commands|::Command::FragmentWords { slot: 1u32, words: @vp_words[..] },
                         |commands|::Command::Texture { slot: 0u32, texture: @r.atlas_tex },
                         |commands|::Command::Texture { slot: 1u32, texture: blur_bind },
                         |commands|::Command::Texture { slot: 2u32, texture: ext_bind },
                         |commands|::Command::Draw { first: 0u32, count: 6u32, instances: list.count }
                     ];
                     |recording|::batch(pass, @batch[..])
+                },
+                false -> {
+                    let reuse: bool8 = r.inst_count > 0u32 && r.inst_gen == list.generation && r.inst_count == list.count;
+                    let buf_ok: bool8 = match reuse {
+                        true -> true,
+                        false -> {
+                            |resources|::destroy_buffer(@mutable r.inst_buf);
+                            let created: bool8 = |resources|::create_buffer(device, @mutable r.inst_buf, @words[..n_words]);
+                            match created {
+                                true -> {
+                                    r.inst_gen = list.generation;
+                                    r.inst_count = list.count;
+                                },
+                                false -> {
+                                    r.inst_gen = 0u32;
+                                    r.inst_count = 0u32;
+                                }
+                            };
+                            created
+                        }
+                    };
+                    match buf_ok {
+                        false -> false,
+                        true -> {
+                            let batch: [|commands|::Command; 7] = [
+                                |commands|::Command::Pipeline { pipeline: pipe },
+                                |commands|::Command::Buffer { slot: 0u32, buffer: @r.inst_buf, offset: 0u64 },
+                                |commands|::Command::VertexWords { slot: 1u32, words: @vp_words[..] },
+                                |commands|::Command::Texture { slot: 0u32, texture: @r.atlas_tex },
+                                |commands|::Command::Texture { slot: 1u32, texture: blur_bind },
+                                |commands|::Command::Texture { slot: 2u32, texture: ext_bind },
+                                |commands|::Command::Draw { first: 0u32, count: 6u32, instances: list.count }
+                            ];
+                            |recording|::batch(pass, @batch[..])
+                        }
+                    }
                 }
             }
         }

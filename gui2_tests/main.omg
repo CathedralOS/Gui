@@ -48,6 +48,7 @@ machine test_layout(
     let root_spec: |layout|::BoxSpec = |layout|::BoxSpec {
         parent: |layout|::NO_NODE,
         first_child: |layout|::NO_NODE,
+        last_child: |layout|::NO_NODE,
         next_sibling: |layout|::NO_NODE,
         axis: |layout|::AXIS_ROW,
         grid_cols: 1u32,

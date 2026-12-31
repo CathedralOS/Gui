@@ -164,6 +164,33 @@ machine clear_atlas_slot(
     }
 }
 
+machine translate_edges(
+    edges: @mutable [|ipath|::Edge],
+    dx: i32,
+    dy: i32,
+    i: u64
+)
+    terminates by edges.length -| i
+{
+    let active: bool8 = i < edges.length;
+    match active {
+        true -> {
+            let e: |ipath|::Edge = edges[i];
+            edges[i] = |ipath|::Edge {
+                x0: |geo|::add_i32(e.x0, dx),
+                y0: |geo|::add_i32(e.y0, dy),
+                x1: |geo|::add_i32(e.x1, dx),
+                y1: |geo|::add_i32(e.y1, dy)
+            };
+        },
+        false -> {}
+    };
+    transition active {
+        true -> translate_edges(edges, dx, dy, i + 1u64),
+        false -> {}
+    }
+}
+
 // Ensures `(glyph_id, px)` is baked into `atlas` as white premultiplied RGBA8 coverage.
 public machine ensure_glyph(
     atlas: @mutable |atl|::Atlas,
@@ -205,21 +232,12 @@ public machine ensure_glyph(
                         true -> {
                             let e: |atl|::AtlasEntry = atlas.entries[idx as u64];
                             clear_atlas_slot(atlas_pixels, atlas.width, e.x as u32, e.y as u32, e.w as u32, e.h as u32, 0u32);
-                            let place: |scontours|::Placement = |scontours|::Placement {
-                                x: |geo|::sub_i32(e.x as i32, x0) *| 64,
-                                baseline: |geo|::sub_i32(e.y as i32, y0) *| 64,
-                                pixels: px,
-                                upem: face.upem
-                            };
-                            let ec2: u64 = |scontours|::edges(@scratch.points[..pcount], place, @mutable scratch.edges[..]);
-                            match ec2 > 0u64 && ec2 <= scratch.edges.length {
-                                true -> {
-                                    let surf: |idraw|::Surface = |idraw|::surface(atlas.width as u64, atlas.height as u64, (atlas.width as u64) *| 4u64);
-                                    let clipped: |idraw|::Surface = |idraw|::clip(surf, e.x as i32, e.y as i32, e.w as i32, e.h as i32);
-                                    _ = |idraw|::fill(atlas_pixels, clipped, @scratch.edges[..ec2], false, 0xFFFF_FFFFu32, @mutable scratch.work[..]);
-                                },
-                                false -> {}
-                            };
+                            let dx: i32 = |geo|::sub_i32(e.x as i32, x0) *| 64;
+                            let dy: i32 = |geo|::sub_i32(e.y as i32, y0) *| 64;
+                            translate_edges(@mutable scratch.edges[..ecount], dx, dy, 0u64);
+                            let surf: |idraw|::Surface = |idraw|::surface(atlas.width as u64, atlas.height as u64, (atlas.width as u64) *| 4u64);
+                            let clipped: |idraw|::Surface = |idraw|::clip(surf, e.x as i32, e.y as i32, e.w as i32, e.h as i32);
+                            _ = |idraw|::fill(atlas_pixels, clipped, @scratch.edges[..ecount], false, 0xFFFF_FFFFu32, @mutable scratch.work[..]);
                             idx
                         }
                     }

@@ -101,6 +101,7 @@ public machine size_percent(
 public data BoxSpec [copy] {
     parent: u32;
     first_child: u32;
+    last_child: u32;
     next_sibling: u32;
     axis: u32;
     grid_cols: u32;
@@ -120,6 +121,7 @@ public machine box_spec(
     BoxSpec {
         parent: NO_NODE,
         first_child: NO_NODE,
+        last_child: NO_NODE,
         next_sibling: NO_NODE,
         axis: axis,
         grid_cols: 1u32,
@@ -158,6 +160,7 @@ public machine arena_add(
             mutable item: BoxSpec = spec;
             item.parent = parent;
             item.first_child = NO_NODE;
+            item.last_child = NO_NODE;
             item.next_sibling = NO_NODE;
             nodes[idx_u64] = item;
             arena.count = idx +| 1u32;
@@ -175,48 +178,30 @@ machine append_child(
     nodes: @mutable [BoxSpec],
     parent: u32,
     child: u32
-)
-    terminates?
-{
+) {
     let p_idx: u64 = parent as u64;
     match p_idx < nodes.length {
         false -> {},
         true -> {
             let first: u32 = nodes[p_idx].first_child;
+            let last: u32 = nodes[p_idx].last_child;
             match first == NO_NODE {
                 true -> {
                     nodes[p_idx].first_child = child;
+                    nodes[p_idx].last_child = child;
                 },
-                false -> append_sibling(nodes, first, child, nodes.length)
+                false -> {
+                    match last != NO_NODE && (last as u64) < nodes.length {
+                        true -> {
+                            nodes[last as u64].next_sibling = child;
+                        },
+                        false -> {}
+                    };
+                    nodes[p_idx].last_child = child;
+                }
             };
         }
     };
-}
-
-machine append_sibling(
-    nodes: @mutable [BoxSpec],
-    cur: u32,
-    child: u32,
-    budget: u64
-)
-    terminates by budget
-{
-    let c_idx: u64 = cur as u64;
-    let valid: bool8 = budget > 0u64 && c_idx < nodes.length;
-    let nxt: u32 = match valid {
-        true -> nodes[c_idx].next_sibling,
-        false -> NO_NODE
-    };
-    match valid && nxt == NO_NODE {
-        true -> {
-            nodes[c_idx].next_sibling = child;
-        },
-        false -> {}
-    };
-    transition valid && nxt != NO_NODE {
-        true -> append_sibling(nodes, nxt, child, budget - 1u64),
-        false -> {}
-    }
 }
 
 machine clamp_size_spec(
