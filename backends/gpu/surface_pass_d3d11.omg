@@ -1,0 +1,488 @@
+// Direct3D 11 GPU renderer for `gui_scene` 24-word Display Lists (`CathedralOS/Gpu`).
+// Exact feature parity with `surface_pass.omg` (Metal) on Windows x86_64:
+//   - Dual-Kawase frosted-glass backdrop blur (half + quarter ping-pong RTs)
+//   - Sub-rect dirty Scribe+Vector glyph/icon atlas upload
+//   - Dynamic `StructuredBuffer<uint>` upload via `MAP_WRITE_DISCARD` (`update_buffer`)
+//   - Retained `CachedLayer`, `Scissor`, and custom shader hooks
+use {omega}/language/core/float/float.omg;
+use {omega}/language/core/memory/unsafe.omg;
+use {omega}/language/core/numeric/numeric_conversion.omg as cv;
+use {gpu}/contracts/commands.omg;
+use {gpu}/gpu.omg;
+use {gpu}/recording.omg;
+use {gpu}/resources.omg;
+use {gpu}/submission.omg;
+use {gui_core}/geometry.omg as geo;
+use {gui_scene}/atlas.omg as atl;
+use {gui_scene}/display_list.omg as dl;
+use shaders/hlsl.omg as sh;
+
+public data D3D11SurfaceRenderer {
+    pipelines: |sh|::SurfacePipelines;
+    atlas_tex: |gpu|::Texture;
+    dummy_tex: |gpu|::Texture;
+    blur_half: |gpu|::Texture;
+    blur_quarter: |gpu|::Texture;
+    inst_buf: |gpu|::Buffer;
+    inst_cap_words: u64;
+    inst_gen: u32;
+    inst_count: u32;
+    atlas_w: u32;
+    atlas_h: u32;
+    atlas_gen: u32;
+    blur_w: u32;
+    blur_h: u32;
+    blur_qw: u32;
+    blur_qh: u32;
+    blur_ready: bool8;
+    opened: bool8;
+}
+
+public machine open(
+    r: @mutable D3D11SurfaceRenderer,
+    device: @|gpu|::Device
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    let dummy_rgba: [u8; 4] = [0u8, 0u8, 0u8, 0u8];
+    let ok: bool8 = !r.opened && |sh|::compile_all(device, @mutable r.pipelines) && |resources|::sampled_texture(
+        device,
+        @mutable r.dummy_tex,
+        1u32,
+        1u32,
+        @dummy_rgba[..]
+    );
+    match ok {
+        true -> {
+            r.inst_cap_words = 0u64;
+            r.inst_gen = 0u32;
+            r.inst_count = 0u32;
+            r.atlas_w = 0u32;
+            r.atlas_h = 0u32;
+            r.atlas_gen = 0u32;
+            r.blur_w = 0u32;
+            r.blur_h = 0u32;
+            r.blur_qw = 0u32;
+            r.blur_qh = 0u32;
+            r.blur_ready = false;
+            r.opened = true;
+        },
+        false -> close(r)
+    };
+    ok
+}
+
+public machine close(
+    r: @mutable D3D11SurfaceRenderer
+)
+    reaches |unsafe|::ForeignCodeExecution
+{
+    |resources|::destroy_pipeline(@mutable r.pipelines.kawase_down);
+    |resources|::destroy_pipeline(@mutable r.pipelines.kawase_up);
+    |resources|::destroy_pipeline(@mutable r.pipelines.blit_bg);
+    |resources|::destroy_pipeline(@mutable r.pipelines.uber_ui);
+    |resources|::destroy_pipeline(@mutable r.pipelines.uber_ui_msaa);
+    |resources|::destroy_buffer(@mutable r.inst_buf);
+    _ = |resources|::destroy_texture(@mutable r.atlas_tex);
+    _ = |resources|::destroy_texture(@mutable r.dummy_tex);
+    _ = |resources|::destroy_texture(@mutable r.blur_half);
+    _ = |resources|::destroy_texture(@mutable r.blur_quarter);
+    r.inst_cap_words = 0u64;
+    r.inst_gen = 0u32;
+    r.inst_count = 0u32;
+    r.atlas_w = 0u32;
+    r.atlas_h = 0u32;
+    r.atlas_gen = 0u32;
+    r.blur_w = 0u32;
+    r.blur_h = 0u32;
+    r.blur_qw = 0u32;
+    r.blur_qh = 0u32;
+    r.blur_ready = false;
+    r.opened = false;
+}
+
+public machine ensure_blur_targets(
+    r: @mutable D3D11SurfaceRenderer,
+    device: @|gpu|::Device,
+    width: u32,
+    height: u32
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    let hw: u32 = match width >= 4u32 { true -> width / 2u32, false -> 2u32 };
+    let hh: u32 = match height >= 4u32 { true -> height / 2u32, false -> 2u32 };
+    let qw: u32 = hw / 2u32;
+    let qh: u32 = hh / 2u32;
+    let ok: bool8 = match r.blur_w == hw && r.blur_h == hh && r.blur_qw == qw && r.blur_qh == qh {
+        true -> true,
+        false -> {
+            _ = |resources|::destroy_texture(@mutable r.blur_half);
+            _ = |resources|::destroy_texture(@mutable r.blur_quarter);
+            let created: bool8 = |resources|::create_texture(device, @mutable r.blur_half, hw, hh, true)
+                && |resources|::create_texture(device, @mutable r.blur_quarter, qw, qh, true);
+            match created {
+                true -> {
+                    r.blur_w = hw;
+                    r.blur_h = hh;
+                    r.blur_qw = qw;
+                    r.blur_qh = qh;
+                    r.blur_ready = false;
+                },
+                false -> {
+                    r.blur_w = 0u32;
+                    r.blur_h = 0u32;
+                    r.blur_qw = 0u32;
+                    r.blur_qh = 0u32;
+                    r.blur_ready = false;
+                }
+            };
+            created
+        }
+    };
+    ok
+}
+
+public machine sync_atlas(
+    r: @mutable D3D11SurfaceRenderer,
+    device: @|gpu|::Device,
+    atlas: @|atl|::Atlas,
+    atlas_pixels: @[u8]
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    let needed: u64 = (atlas.width as u64) *| (atlas.height as u64) *| 4u64;
+    let ok: bool8 = match {
+        !r.opened || atlas.width == 0u32 || atlas.height == 0u32 || needed > atlas_pixels.length -> false,
+        r.atlas_w == atlas.width && r.atlas_h == atlas.height && r.atlas_gen == atlas.generation -> true,
+        r.atlas_w == atlas.width && r.atlas_h == atlas.height -> {
+            let dr: |geo|::Rect = atlas.dirty_rect;
+            let use_sub: bool8 = atlas.dirty && dr.x >= 0 && dr.y >= 0 && dr.w > 0 && dr.h > 0
+                && (dr.x as u64) +| (dr.w as u64) <= (atlas.width as u64)
+                && (dr.y as u64) +| (dr.h as u64) <= (atlas.height as u64);
+            let up: bool8 = match use_sub {
+                true -> {
+                    let dx: u32 = |cv|::narrow_i32_to_u32_saturating(dr.x);
+                    let dy: u32 = |cv|::narrow_i32_to_u32_saturating(dr.y);
+                    let dw: u32 = |cv|::narrow_i32_to_u32_saturating(dr.w);
+                    let dh: u32 = |cv|::narrow_i32_to_u32_saturating(dr.h);
+                    let stride: u64 = (atlas.width as u64) *| 4u64;
+                    let start: u64 = (dy as u64) *| stride +| (dx as u64) *| 4u64;
+                    let sub_len: u64 = ((dh as u64) -| 1u64) *| stride +| (dw as u64) *| 4u64;
+                    let end: u64 = start +| sub_len;
+                    match start <= end && end <= atlas_pixels.length {
+                        true -> |resources|::update_texture_region(
+                            @mutable r.atlas_tex,
+                            dx,
+                            dy,
+                            dw,
+                            dh,
+                            @atlas_pixels[start..end],
+                            stride
+                        ),
+                        false -> |resources|::update_texture(@mutable r.atlas_tex, @atlas_pixels[..needed])
+                    }
+                },
+                false -> |resources|::update_texture(@mutable r.atlas_tex, @atlas_pixels[..needed])
+            };
+            match up {
+                true -> { r.atlas_gen = atlas.generation; },
+                false -> {}
+            };
+            up
+        },
+        _ -> {
+            _ = |resources|::destroy_texture(@mutable r.atlas_tex);
+            let created: bool8 = |resources|::sampled_texture(device, @mutable r.atlas_tex, atlas.width, atlas.height, @atlas_pixels[..needed]);
+            match created {
+                true -> {
+                    r.atlas_w = atlas.width;
+                    r.atlas_h = atlas.height;
+                    r.atlas_gen = atlas.generation;
+                },
+                false -> {
+                    r.atlas_w = 0u32;
+                    r.atlas_h = 0u32;
+                }
+            };
+            created
+        }
+    };
+    ok
+}
+
+public machine run_blur_passes(
+    r: @mutable D3D11SurfaceRenderer,
+    device: @|gpu|::Device,
+    scene_tex: @|gpu|::Texture,
+    scene_w: u32,
+    scene_h: u32
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    let ok_targets: bool8 = r.opened && scene_w > 0u32 && scene_h > 0u32 && |gpu|::ready(scene_tex) && ensure_blur_targets(r, device, scene_w, scene_h);
+    let ok: bool8 = match ok_targets {
+        false -> false,
+        true -> {
+            let p1: bool8 = run_blur_step(device, @r.pipelines.kawase_down, scene_tex, @mutable r.blur_half, 1.0f32 / |geo|::u32_to_f32(scene_w), 1.0f32 / |geo|::u32_to_f32(scene_h), 1.5f32);
+            let p2: bool8 = p1 && run_blur_step(device, @r.pipelines.kawase_down, @r.blur_half, @mutable r.blur_quarter, 1.0f32 / |geo|::u32_to_f32(r.blur_w), 1.0f32 / |geo|::u32_to_f32(r.blur_h), 2.0f32);
+            let p3: bool8 = p2 && run_blur_step(device, @r.pipelines.kawase_up, @r.blur_quarter, @mutable r.blur_half, 1.0f32 / |geo|::u32_to_f32(r.blur_qw), 1.0f32 / |geo|::u32_to_f32(r.blur_qh), 2.0f32);
+            r.blur_ready = p3;
+            p3
+        }
+    };
+    ok
+}
+
+machine run_blur_step(
+    device: @|gpu|::Device,
+    pipe: @|gpu|::Pipeline,
+    src: @|gpu|::Texture,
+    dst: @mutable |gpu|::Texture,
+    inv_w: f32,
+    inv_h: f32,
+    offset_px: f32
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    mutable pass: |recording|::Pass;
+    let began: bool8 = |submission|::begin(device, @mutable pass, dst, true);
+    let words: [u32; 4] = [
+        |float|::to_bits(inv_w),
+        |float|::to_bits(inv_h),
+        |float|::to_bits(offset_px),
+        0u32
+    ];
+    let batch: [|commands|::Command; 4] = [
+        |commands|::Command::Pipeline { pipeline: pipe },
+        |commands|::Command::FragmentWords { slot: 0u32, words: @words[..] },
+        |commands|::Command::Texture { slot: 0u32, texture: src },
+        |commands|::Command::Draw { first: 0u32, count: 3u32, instances: 1u32 }
+    ];
+    let drawn: bool8 = began && |recording|::batch(@mutable pass, @batch[..]);
+    let res: bool8 = match {
+        drawn -> |submission|::submit(@mutable pass, dst),
+        began -> {
+            _ = |submission|::cancel(@mutable pass, dst);
+            false
+        },
+        _ -> false
+    };
+    res
+}
+
+public machine record_blit(
+    r: @D3D11SurfaceRenderer,
+    pass: @mutable |recording|::Pass,
+    src: @|gpu|::Texture
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    let batch: [|commands|::Command; 3] = [
+        |commands|::Command::Pipeline { pipeline: @r.pipelines.blit_bg },
+        |commands|::Command::Texture { slot: 0u32, texture: src },
+        |commands|::Command::Draw { first: 0u32, count: 3u32, instances: 1u32 }
+    ];
+    r.opened && |gpu|::ready(src) && |recording|::batch(pass, @batch[..])
+}
+
+// Records the entire 24-word `GUI2` DisplayList into `pass` in ONE instanced draw call.
+// On D3D11, `inst_words` is bound as `StructuredBuffer<uint> : register(t0)` via `r.inst_buf`
+// (`MAP_WRITE_DISCARD`), and `ViewportU` is bound at `b1` via `VertexWords`.
+public machine record_ui(
+    r: @mutable D3D11SurfaceRenderer,
+    device: @|gpu|::Device,
+    pass: @mutable |recording|::Pass,
+    list: @|dl|::DisplayList,
+    words: @[u32],
+    atlas: @|atl|::Atlas,
+    atlas_pixels: @[u8],
+    ext_tex: @|gpu|::Texture,
+    use_msaa: bool8
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    let n_words: u64 = |dl|::word_count(list);
+    let ok: bool8 = match {
+        !r.opened -> false,
+        list.count == 0u32 -> true,
+        n_words > words.length -> false,
+        !sync_atlas(r, device, atlas, atlas_pixels) -> false,
+        _ -> {
+            let has_blur: f32 = match r.blur_ready && |gpu|::ready(@r.blur_half) {
+                true -> 1.0f32,
+                false -> 0.0f32
+            };
+            let vp_words: [u32; 4] = [
+                |float|::to_bits(|geo|::u32_to_f32(list.width)),
+                |float|::to_bits(|geo|::u32_to_f32(list.height)),
+                |float|::to_bits(|geo|::u32_to_f32(list.dpr_milli) * 0.001f32),
+                |float|::to_bits(has_blur)
+            ];
+            let blur_bind: @|gpu|::Texture = match r.blur_ready && |gpu|::ready(@r.blur_half) {
+                true -> @r.blur_half,
+                false -> @r.dummy_tex
+            };
+            let ext_bind: @|gpu|::Texture = match |gpu|::ready(ext_tex) {
+                true -> ext_tex,
+                false -> @r.dummy_tex
+            };
+            let pipe: @|gpu|::Pipeline = match use_msaa {
+                true -> @r.pipelines.uber_ui_msaa,
+                false -> @r.pipelines.uber_ui
+            };
+            let reuse: bool8 = r.inst_count > 0u32 && r.inst_gen == list.generation && r.inst_count == list.count;
+            let can_update: bool8 = r.inst_cap_words >= n_words && r.inst_cap_words > 0u64;
+            let buf_ok: bool8 = match {
+                reuse -> true,
+                can_update -> {
+                    let updated: bool8 = |resources|::update_buffer(@r.inst_buf, 0u64, @words[..n_words]);
+                    match updated {
+                        true -> {
+                            r.inst_gen = list.generation;
+                            r.inst_count = list.count;
+                        },
+                        false -> {}
+                    };
+                    updated
+                },
+                _ -> {
+                    |resources|::destroy_buffer(@mutable r.inst_buf);
+                    let created: bool8 = |resources|::create_buffer(device, @mutable r.inst_buf, @words[..n_words]);
+                    match created {
+                        true -> {
+                            r.inst_cap_words = n_words;
+                            r.inst_gen = list.generation;
+                            r.inst_count = list.count;
+                        },
+                        false -> {
+                            r.inst_cap_words = 0u64;
+                            r.inst_gen = 0u32;
+                            r.inst_count = 0u32;
+                        }
+                    };
+                    created
+                }
+            };
+            match buf_ok {
+                false -> false,
+                true -> {
+                    let batch: [|commands|::Command; 7] = [
+                        |commands|::Command::Pipeline { pipeline: pipe },
+                        |commands|::Command::Buffer { slot: 0u32, buffer: @r.inst_buf, offset: 0u64 },
+                        |commands|::Command::VertexWords { slot: 1u32, words: @vp_words[..] },
+                        |commands|::Command::Texture { slot: 0u32, texture: @r.atlas_tex },
+                        |commands|::Command::Texture { slot: 1u32, texture: blur_bind },
+                        |commands|::Command::Texture { slot: 2u32, texture: ext_bind },
+                        |commands|::Command::Draw { first: 0u32, count: 6u32, instances: list.count }
+                    ];
+                    |recording|::batch(pass, @batch[..])
+                }
+            }
+        }
+    };
+    ok
+}
+
+public data CachedLayer {
+    tex: |gpu|::Texture;
+    width: u32;
+    height: u32;
+    generation: u32;
+    valid: bool8;
+}
+
+public machine ensure_layer(
+    layer: @mutable CachedLayer,
+    device: @|gpu|::Device,
+    width: u32,
+    height: u32
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    let ok: bool8 = match width > 0u32 && height > 0u32 {
+        false -> false,
+        true ->
+            match layer.valid && layer.width == width && layer.height == height {
+                true -> true,
+                false -> {
+                    _ = |resources|::destroy_texture(@mutable layer.tex);
+                    let created: bool8 = |resources|::create_texture(device, @mutable layer.tex, width, height, true);
+                    match created {
+                        true -> {
+                            layer.width = width;
+                            layer.height = height;
+                            layer.generation = 0u32;
+                            layer.valid = true;
+                        },
+                        false -> {
+                            layer.width = 0u32;
+                            layer.height = 0u32;
+                            layer.generation = 0u32;
+                            layer.valid = false;
+                        }
+                    };
+                    created
+                }
+            }
+    };
+    ok
+}
+
+public machine destroy_layer(
+    layer: @mutable CachedLayer
+)
+    reaches |unsafe|::ForeignCodeExecution
+{
+    _ = |resources|::destroy_texture(@mutable layer.tex);
+    layer.width = 0u32;
+    layer.height = 0u32;
+    layer.generation = 0u32;
+    layer.valid = false;
+}
+
+public machine begin_layer_pass(
+    device: @|gpu|::Device,
+    pass: @mutable |recording|::Pass,
+    layer: @mutable CachedLayer,
+    clear: bool8
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    layer.valid && |submission|::begin(device, pass, @mutable layer.tex, clear)
+}
+
+public machine submit_layer_pass(
+    pass: @mutable |recording|::Pass,
+    layer: @mutable CachedLayer
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    let ok: bool8 = |submission|::submit(pass, @mutable layer.tex);
+    match ok {
+        true -> { layer.generation = layer.generation +% 1u32; },
+        false -> {}
+    };
+    ok
+}
+
+public machine record_scissor(
+    pass: @mutable |recording|::Pass,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    |recording|::record(pass, |commands|::Command::Scissor { x: x, y: y, width: width, height: height })
+}
+
+public machine record_blit_layer(
+    r: @D3D11SurfaceRenderer,
+    pass: @mutable |recording|::Pass,
+    layer: @CachedLayer
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    layer.valid && record_blit(r, pass, @layer.tex)
+}

@@ -1,0 +1,380 @@
+// Headless Windows D3D11 + HLSL SM 5.0 `GUI2` GPU Benchmark & Pixel Sanity Verifier.
+// Mirrors the M4 Metal benchmark (960x600, 200 GPU-synced frames per workload) + verifies
+// real non-zero rendered pixels via `resources::readback` on Windows x86_64.
+use {omega}/language/core/memory/unsafe.omg as trust;
+use {gpu}/gpu.omg;
+use {gpu}/providers/d3d11/calling.omg as com_abi;
+use {gpu}/recording.omg;
+use {gpu}/resources.omg;
+use {gpu}/submission.omg;
+use {gui_core}/geometry.omg as geo;
+use {gui_scene}/atlas.omg as atl;
+use {gui_scene}/display_list.omg as dl;
+use {gui_scene}/style.omg as st;
+use {gui_backend_gpu}/surface_pass_d3d11.omg as sp;
+use {system}/calling/calling.omg as abi;
+
+public boundary trait WinClock: |abi|::Calling<|com_abi|::Win64DllCalling> {
+    machine qpc(out_val: @mutable i64) -> i32
+    reaches |trust|::ForeignCodeExecution;
+    machine qpf(out_val: @mutable i64) -> i32
+    reaches |trust|::ForeignCodeExecution;
+}
+
+public boundary trait WinCon: |abi|::Calling<|com_abi|::Win64DllCalling> {
+    machine get_std_handle(std_id: i32) -> u64
+    reaches |trust|::ForeignCodeExecution;
+    machine write_file(h: u64, buf: u64, len: u32, written: @mutable u32, ov: u64) -> i32
+    reaches |trust|::ForeignCodeExecution;
+}
+
+machine print_bytes(s: @[u8])
+    reaches |trust|::ForeignCodeExecution
+{
+    match s.length > 0u64 && s.length < 4096u64 {
+        true -> {
+            let h: u64 = WinCon::get_std_handle(-11);
+            mutable w: u32 = 0u32;
+            _ = WinCon::write_file(h, address_of(@s[0]) as u64, s.length as u32, @mutable w, 0u64);
+        },
+        false -> {}
+    };
+}
+
+machine write_u64_digits(buf: @mutable [u8; 32], pos: u64, v: u64) -> u64
+    requires pos < 32u64
+    terminates by v
+{
+    let out: u64 = match v == 0u64 {
+        true -> pos,
+        false -> {
+            let digit: u8 = ((v % 10u64) + 48u64) as u8;
+            buf[pos] = digit;
+            match pos > 0u64 {
+                true -> write_u64_digits(buf, pos - 1u64, v / 10u64),
+                false -> 0u64
+            }
+        }
+    };
+    out
+}
+
+machine print_u64(v: u64)
+    reaches |trust|::ForeignCodeExecution
+{
+    match v == 0u64 {
+        true -> print_bytes("0"),
+        false -> {
+            mutable buf: [u8; 32];
+            let next: u64 = write_u64_digits(@mutable buf, 31u64, v);
+            let start: u64 = match next < 31u64 { true -> next + 1u64, false -> 31u64 };
+            print_bytes(@buf[start..32u64]);
+        }
+    };
+}
+
+machine print_ms_us(us: u64)
+    reaches |trust|::ForeignCodeExecution
+{
+    let ms_int: u64 = us / 1000u64;
+    let ms_frac: u64 = us % 1000u64;
+    print_u64(ms_int);
+    print_bytes(".");
+    match ms_frac < 100u64 { true -> print_bytes("0"), false -> {} };
+    match ms_frac < 10u64 { true -> print_bytes("0"), false -> {} };
+    print_u64(ms_frac);
+    print_bytes(" ms");
+}
+
+machine now_qpc() -> i64
+    reaches |trust|::ForeignCodeExecution
+{
+    mutable t: i64 = 0i64;
+    _ = WinClock::qpc(@mutable t);
+    t
+}
+
+machine build_cards_list(
+    list: @mutable |dl|::DisplayList,
+    words: @mutable [u32; 4096],
+    n_cards: u32,
+    idx: u32,
+    glass: bool8
+)
+    terminates by n_cards - idx
+    requires idx <= n_cards
+{
+    let active: bool8 = idx < n_cards;
+    match active {
+        true -> {
+            let col: u32 = idx % 8u32;
+            let row: u32 = idx / 8u32;
+            let x: f32 = 16.0f32 + |geo|::u32_to_f32(col *| 116u32);
+            let y: f32 = 16.0f32 + |geo|::u32_to_f32(row *| 94u32);
+            mutable s: |st|::BoxStyle;
+            s.fill_rgba = match glass { true -> 0xFFFFFF38u32, false -> 0x243448FFu32 };
+            s.fill_rgba_end = s.fill_rgba;
+            s.border = |st|::Border { width: 1.0f32, rgba: match glass { true -> 0xFFFFFF66u32, false -> 0x4A6488FFu32 } };
+            s.radii = |st|::Radii { tl: 12.0f32, tr: 12.0f32, br: 12.0f32, bl: 12.0f32 };
+            s.shadow = |st|::Shadow { blur: 16.0f32, dx: 0.0f32, dy: 4.0f32, rgba: 0x00000048u32 };
+            s.glass_blur = match glass { true -> 1.0f32, false -> 0.0f32 };
+            s.opacity = 1.0f32;
+            _ = |dl|::push_box(list, @mutable words[..], |geo|::rect_f(x, y, 104.0f32, 82.0f32), s);
+        },
+        false -> {}
+    };
+    transition active {
+        true -> build_cards_list(list, words, n_cards, idx + 1u32, glass),
+        false -> {}
+    }
+}
+
+machine run_full_frames(
+    r: @mutable |sp|::D3D11SurfaceRenderer,
+    dev: @|gpu|::Device,
+    target: @mutable |gpu|::Texture,
+    bg_tex: @|gpu|::Texture,
+    list: @|dl|::DisplayList,
+    words: @[u32],
+    atlas: @|atl|::Atlas,
+    atlas_px: @[u8],
+    do_blur: bool8,
+    rem: u32
+) -> bool8
+    terminates by rem
+    reaches |trust|::ForeignCodeExecution
+{
+    let out: bool8 = match rem == 0u32 {
+        true -> true,
+        false -> {
+            let b_ok: bool8 = match do_blur {
+                true -> |sp|::run_blur_passes(r, dev, bg_tex, 960u32, 600u32),
+                false -> true
+            };
+            mutable pass: |recording|::Pass;
+            let ok0: bool8 = b_ok && |submission|::begin(dev, @mutable pass, target, true);
+            let ok1: bool8 = ok0 && |sp|::record_ui(r, dev, @mutable pass, list, words, atlas, atlas_px, bg_tex, false);
+            let ok2: bool8 = ok1 && |submission|::complete(@mutable pass, target);
+            match ok2 {
+                true -> run_full_frames(r, dev, target, bg_tex, list, words, atlas, atlas_px, do_blur, rem - 1u32),
+                false -> false
+            }
+        }
+    };
+    out
+}
+
+machine run_cached_drag_frames(
+    r: @mutable |sp|::D3D11SurfaceRenderer,
+    dev: @|gpu|::Device,
+    target: @mutable |gpu|::Texture,
+    cache: @mutable |sp|::CachedLayer,
+    bg_tex: @|gpu|::Texture,
+    knob_list: @|dl|::DisplayList,
+    knob_words: @[u32],
+    hud_list: @|dl|::DisplayList,
+    hud_words: @[u32],
+    atlas: @|atl|::Atlas,
+    atlas_px: @[u8],
+    rem: u32
+) -> bool8
+    terminates by rem
+    reaches |trust|::ForeignCodeExecution
+{
+    let out: bool8 = match rem == 0u32 {
+        true -> true,
+        false -> {
+            // 1. Scissored 128x128 partial update of one dragged knob in CachedLayer
+            mutable kpass: |recording|::Pass;
+            let k0: bool8 = |sp|::begin_layer_pass(dev, @mutable kpass, cache, false);
+            let k1: bool8 = k0 && |sp|::record_scissor(@mutable kpass, 400u32, 220u32, 128u32, 128u32);
+            let k2: bool8 = k1 && |sp|::record_ui(r, dev, @mutable kpass, knob_list, knob_words, atlas, atlas_px, bg_tex, false);
+            let k3: bool8 = k2 && |sp|::submit_layer_pass(@mutable kpass, cache);
+            // 2. Blit CachedLayer + 12-inst HUD overlay to target
+            mutable fpass: |recording|::Pass;
+            let f0: bool8 = k3 && |submission|::begin(dev, @mutable fpass, target, false);
+            let f1: bool8 = f0 && |sp|::record_blit_layer(r, @mutable fpass, cache);
+            let f2: bool8 = f1 && |sp|::record_ui(r, dev, @mutable fpass, hud_list, hud_words, atlas, atlas_px, bg_tex, false);
+            let f3: bool8 = f2 && |submission|::complete(@mutable fpass, target);
+            match f3 {
+                true -> run_cached_drag_frames(r, dev, target, cache, bg_tex, knob_list, knob_words, hud_list, hud_words, atlas, atlas_px, rem - 1u32),
+                false -> false
+            }
+        }
+    };
+    out
+}
+
+machine qpc_diff_us(a: i64, b: i64, freq_u: u64) -> u64
+    requires freq_u > 0u64
+{
+    let out: u64 = match a >= 0i64 && b > a {
+        true -> ((b - a) as u64) *| 1000000u64 / freq_u,
+        false -> 0u64
+    };
+    out
+}
+
+machine count_nonzero_px(px: @[u8], idx: u64, acc: u64) -> u64
+    requires idx <= px.length
+    terminates by px.length - idx
+{
+    let out: u64 = match px.length >= 4u64 && idx <= px.length - 4u64 {
+        false -> acc,
+        true -> {
+            let nz: u64 = match px[idx] != 0u8 || px[idx + 1u64] != 0u8 || px[idx + 2u64] != 0u8 {
+                true -> 1u64,
+                false -> 0u64
+            };
+            count_nonzero_px(px, idx + 4u64, acc +| nz)
+        }
+    };
+    out
+}
+
+public machine main()
+    reaches |trust|::ForeignCodeExecution
+{
+    mutable freq: i64 = 1i64;
+    _ = WinClock::qpf(@mutable freq);
+    let freq_u: u64 = match freq > 0i64 { true -> freq as u64, false -> 1u64 };
+
+    mutable dev: |gpu|::Device;
+    let dev_ok: bool8 = |resources|::open(@mutable dev);
+    match dev_ok {
+        false -> print_bytes("FAIL: resources::open\n"),
+        true -> {
+            mutable r: |sp|::D3D11SurfaceRenderer;
+            let open_ok: bool8 = |sp|::open(@mutable r, @dev);
+            match open_ok {
+                false -> {
+                    print_bytes("FAIL: D3D11SurfaceRenderer::open (HLSL compile)\n");
+                    |resources|::close(@mutable dev);
+                },
+                true -> {
+                    mutable target: |gpu|::Texture;
+                    mutable bg_tex: |gpu|::Texture;
+                    mutable cache: |sp|::CachedLayer;
+                    let t_ok: bool8 = |resources|::create_texture(@dev, @mutable target, 960u32, 600u32, true)
+                        && |resources|::create_texture(@dev, @mutable bg_tex, 960u32, 600u32, true)
+                        && |sp|::ensure_layer(@mutable cache, @dev, 960u32, 600u32);
+
+                    // Clear bg_tex once so it is ready for blur passes
+                    mutable bg_pass: |recording|::Pass;
+                    let bg_ok: bool8 = t_ok
+                        && |submission|::begin(@dev, @mutable bg_pass, @mutable bg_tex, true)
+                        && |submission|::complete(@mutable bg_pass, @mutable bg_tex);
+
+                    mutable atlas: |atl|::Atlas;
+                    atlas.width = 4u32;
+                    atlas.height = 4u32;
+                    atlas.generation = 1u32;
+                    mutable atlas_px: [u8; 64];
+                    atlas_px[0] = 255u8; atlas_px[1] = 255u8; atlas_px[2] = 255u8; atlas_px[3] = 255u8;
+
+                    mutable list_cards: |dl|::DisplayList;
+                    |dl|::begin(@mutable list_cards, 960u32, 600u32, 1.0f32);
+                    mutable words_cards: [u32; 4096];
+                    build_cards_list(@mutable list_cards, @mutable words_cards, 48u32, 0u32, false);
+
+                    mutable list_glass: |dl|::DisplayList;
+                    |dl|::begin(@mutable list_glass, 960u32, 600u32, 1.0f32);
+                    mutable words_glass: [u32; 4096];
+                    build_cards_list(@mutable list_glass, @mutable words_glass, 48u32, 0u32, true);
+
+                    mutable list_knob: |dl|::DisplayList;
+                    |dl|::begin(@mutable list_knob, 960u32, 600u32, 1.0f32);
+                    mutable words_knob: [u32; 4096];
+                    mutable ks: |st|::BoxStyle;
+                    ks.fill_rgba = 0xD8E0E8FFu32;
+                    ks.fill_rgba_end = 0xD8E0E8FFu32;
+                    ks.border = |st|::Border { width: 2.0f32, rgba: 0x8090A0FFu32 };
+                    ks.radii = |st|::Radii { tl: 60.0f32, tr: 60.0f32, br: 60.0f32, bl: 60.0f32 };
+                    ks.opacity = 1.0f32;
+                    _ = |dl|::push_box(@mutable list_knob, @mutable words_knob[..], |geo|::rect_f(404.0f32, 224.0f32, 120.0f32, 120.0f32), ks);
+
+                    mutable list_hud: |dl|::DisplayList;
+                    |dl|::begin(@mutable list_hud, 960u32, 600u32, 1.0f32);
+                    mutable words_hud: [u32; 4096];
+                    build_cards_list(@mutable list_hud, @mutable words_hud, 6u32, 0u32, false);
+
+                    // Prime cache layer once
+                    mutable cpass: |recording|::Pass;
+                    let c_ok: bool8 = bg_ok
+                        && |sp|::begin_layer_pass(@dev, @mutable cpass, @mutable cache, true)
+                        && |sp|::record_ui(@mutable r, @dev, @mutable cpass, @list_cards, @words_cards[..], @atlas, @atlas_px[..], @bg_tex, false)
+                        && |sp|::submit_layer_pass(@mutable cpass, @mutable cache);
+
+                    // Warmup 20 frames
+                    let w_ok: bool8 = c_ok && run_full_frames(@mutable r, @dev, @mutable target, @bg_tex, @list_cards, @words_cards[..], @atlas, @atlas_px[..], false, 20u32);
+
+                    // Workload 1: 96 instances (48 cards + shadows, no blur) x 200 frames
+                    let t0: i64 = now_qpc();
+                    let ok1: bool8 = w_ok && run_full_frames(@mutable r, @dev, @mutable target, @bg_tex, @list_cards, @words_cards[..], @atlas, @atlas_px[..], false, 200u32);
+                    let t1: i64 = now_qpc();
+
+                    // Pixel readback sanity check on a 128x128 render target!
+                    mutable rb_tex: |gpu|::Texture;
+                    mutable rb_list: |dl|::DisplayList;
+                    |dl|::begin(@mutable rb_list, 128u32, 128u32, 1.0f32);
+                    mutable rb_words: [u32; 256];
+                    _ = |dl|::push_box(@mutable rb_list, @mutable rb_words[..], |geo|::rect_f(16.0f32, 16.0f32, 96.0f32, 96.0f32), ks);
+                    mutable rb_pass: |recording|::Pass;
+                    mutable rb: [u8; 65536];
+                    let rb_ok: bool8 = ok1
+                        && |resources|::create_texture(@dev, @mutable rb_tex, 128u32, 128u32, true)
+                        && |submission|::begin(@dev, @mutable rb_pass, @mutable rb_tex, true)
+                        && |sp|::record_ui(@mutable r, @dev, @mutable rb_pass, @rb_list, @rb_words[..], @atlas, @atlas_px[..], @bg_tex, false)
+                        && |submission|::complete(@mutable rb_pass, @mutable rb_tex)
+                        && |resources|::readback(@rb_tex, @mutable rb[..]);
+                    _ = |resources|::destroy_texture(@mutable rb_tex);
+                    let nz_px: u64 = match rb_ok { true -> count_nonzero_px(@rb[..], 0u64, 0u64), false -> 0u64 };
+
+                    // Workload 2: 96 instances + 3-pass Dual-Kawase glass blur x 200 frames
+                    let t2: i64 = now_qpc();
+                    let ok2: bool8 = ok1 && run_full_frames(@mutable r, @dev, @mutable target, @bg_tex, @list_glass, @words_glass[..], @atlas, @atlas_px[..], true, 200u32);
+                    let t3: i64 = now_qpc();
+
+                    // Workload 3: CachedLayer + 128x128 scissored knob drag + 12-inst HUD x 200 frames
+                    let t4: i64 = now_qpc();
+                    let ok3: bool8 = ok2 && run_cached_drag_frames(@mutable r, @dev, @mutable target, @mutable cache, @bg_tex, @list_knob, @words_knob[..], @list_hud, @words_hud[..], @atlas, @atlas_px[..], 200u32);
+                    let t5: i64 = now_qpc();
+
+                    let us1: u64 = qpc_diff_us(t0, t1, freq_u);
+                    let us2: u64 = qpc_diff_us(t2, t3, freq_u);
+                    let us3: u64 = qpc_diff_us(t4, t5, freq_u);
+
+                    print_bytes("CathedralOS/Gui + CathedralOS/Gpu Windows D3D11 Benchmark (960x600, 200 frames each)\n");
+                    print_bytes("  Readback nonzero pixels (128x128): ");
+                    print_u64(nz_px);
+                    print_bytes(" / 16384\n");
+                    print_bytes("  W1 Full GUI2 96 inst (no blur):      total=");
+                    print_ms_us(us1);
+                    print_bytes("  per-frame=");
+                    print_ms_us(us1 / 200u64);
+                    print_bytes("\n");
+                    print_bytes("  W2 Full GUI2 96 inst + 3-pass blur:  total=");
+                    print_ms_us(us2);
+                    print_bytes("  per-frame=");
+                    print_ms_us(us2 / 200u64);
+                    print_bytes("\n");
+                    print_bytes("  W3 CachedLayer + 128x128 drag + HUD: total=");
+                    print_ms_us(us3);
+                    print_bytes("  per-frame=");
+                    print_ms_us(us3 / 200u64);
+                    print_bytes("\n");
+
+                    |sp|::destroy_layer(@mutable cache);
+                    _ = |resources|::destroy_texture(@mutable bg_tex);
+                    _ = |resources|::destroy_texture(@mutable target);
+                    |sp|::close(@mutable r);
+                    |resources|::close(@mutable dev);
+                    match ok3 && rb_ok && nz_px > 5000u64 {
+                        true -> print_bytes("PASS: Windows D3D11 + HLSL GUI2 verified!\n"),
+                        false -> print_bytes("FAIL: render or readback check failed!\n")
+                    };
+                }
+            };
+        }
+    };
+}

@@ -1,0 +1,35 @@
+use {omega}/build/dependency.omg;
+use {omega}/language/core/authority/native_execution_authority.omg as native_exec;
+use {omega}/language/core/memory/unsafe.omg;
+use {omega}/language/core/process/external_binding.omg as native;
+use main.omg;
+
+machine build(
+    builder: @mutable BuildPlan
+) {
+    builder.product = BuildProduct::Application { name: "bench_d3d11" };
+    Build::enable_unsafe::<|unsafe|::ForeignCodeExecution>(builder);
+    let services: [BoundaryServiceReference; 2] = [
+        Build::service::<|native_exec|::NativeImageLoad>(builder),
+        Build::service::<|unsafe|::ForeignCodeExecution>(builder)
+    ];
+    _ = |dependency|::add(builder, |dependency|::from_source(Source::Bundled { name: "system" }));
+    _ = |dependency|::add(builder, |dependency|::from_source(Source::Path { location: "../../core" }));
+    _ = |dependency|::add(builder, |dependency|::from_source(Source::Path { location: "../../scene" }));
+    _ = |dependency|::add(builder, |dependency|::from_source(Source::Path { location: "../../../Gpu/source" }), @services[..]);
+    _ = |dependency|::add(builder, |dependency|::from_source(Source::Path { location: "../../backends/gpu" }), @services[..]);
+    Build::bind(builder, windows_x86_64::ProgramEntry, |main|::main);
+
+    Build::bind_native::<|main|::WinClock::qpc>(builder, windows_x86_64, |native|::ForeignBinding::DllImport {
+        import: |native|::DllImport::PeByName { library: "kernel32.dll", export: "QueryPerformanceCounter" }
+    });
+    Build::bind_native::<|main|::WinClock::qpf>(builder, windows_x86_64, |native|::ForeignBinding::DllImport {
+        import: |native|::DllImport::PeByName { library: "kernel32.dll", export: "QueryPerformanceFrequency" }
+    });
+    Build::bind_native::<|main|::WinCon::get_std_handle>(builder, windows_x86_64, |native|::ForeignBinding::DllImport {
+        import: |native|::DllImport::PeByName { library: "kernel32.dll", export: "GetStdHandle" }
+    });
+    Build::bind_native::<|main|::WinCon::write_file>(builder, windows_x86_64, |native|::ForeignBinding::DllImport {
+        import: |native|::DllImport::PeByName { library: "kernel32.dll", export: "WriteFile" }
+    });
+}
