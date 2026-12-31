@@ -84,8 +84,8 @@
     }
     return {
       destroy: function () { bufs.forEach(function (b) { try { b.destroy(); } catch (_) {} }); },
-      run: function (enc, app2, state2, mem2) {
-        const active = Number(app2.l2_prepare_frame(state2));
+      run: function (enc, app2, state2, mem2, alreadyPrepared) {
+        const active = alreadyPrepared ? 1 : Number(app2.l2_prepare_frame(state2));
         if (!active) {
           if (scene3d && scene3d.setScreenRgbaBuffer) scene3d.setScreenRgbaBuffer(null, 0, 0);
           return;
@@ -175,11 +175,15 @@
             const hasMesh = scene3d && typeof app.mesh_uniforms_ptr === 'function';
             const enc = device.createCommandEncoder();
             if (hasMesh && scene3d.isActive(app, state, mem)) {
-              if (!l2Runner && !l2Failed && typeof app.l2_prepare_frame === 'function' && Number(app.l2_prepare_frame(state)) !== 0) {
-                try { l2Runner = createGenericL2Runner(device, app, state, mem, scene3d); }
-                catch (err) { console.warn('L2 compute disabled:', err); l2Failed = true; }
+              let l2Prepared = false;
+              if (!l2Runner && !l2Failed && typeof app.l2_prepare_frame === 'function') {
+                if (Number(app.l2_prepare_frame(state)) !== 0) {
+                  l2Prepared = true;
+                  try { l2Runner = createGenericL2Runner(device, app, state, mem, scene3d); }
+                  catch (err) { console.warn('L2 compute disabled:', err); l2Failed = true; }
+                }
               }
-              if (l2Runner) l2Runner.run(enc, app, state, mem);
+              if (l2Runner) l2Runner.run(enc, app, state, mem, l2Prepared);
               scene3d.renderTo(enc, sceneTex, app, state, mem, dirtyMask, pW, pH);
               hasSceneBg = true;
             } else if (pixelsPtr > 0 && logicalW > 0 && logicalH > 0 && ((dirtyMask & 1) !== 0 || bgW !== logicalW || bgH !== logicalH)) {
