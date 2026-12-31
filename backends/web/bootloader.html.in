@@ -944,11 +944,48 @@ registerProcessor('nostalgia-audio', NostalgiaRingSink);
     restoreSramFromIdb();
     restoreKeymapFromIdb();
 
+    // --- Dumb WasmJIT Syscall Trampoline (all lifting/SMC/horizon logic lives in pure Omega) ---
+    let jitExec = null, jitGen = 0, jitEnabled = false;
+    const hasWasmJit = typeof app.tick_dt_disc_jit === 'function' && typeof app.wasm_jit_resume === 'function' && typeof app.wasm_jit_pack_gen === 'function';
+    if (hasWasmJit && typeof app.wasm_jit_set_enabled === 'function') {
+      try {
+        new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
+        app.wasm_jit_set_enabled(state, 1);
+        jitEnabled = true;
+      } catch (_) { app.wasm_jit_set_enabled(state, 0); }
+    }
+    function syncWasmJitPack() {
+      if (!jitEnabled) return;
+      const g = Number(app.wasm_jit_pack_gen(state));
+      if (g === jitGen || g === 0) return;
+      jitGen = g;
+      const len = Number(app.wasm_jit_bytes_len(state));
+      const ptr = Number(app.wasm_jit_bytes_ptr(state));
+      if (len > 8) {
+        try {
+          const mod = new WebAssembly.Module(new Uint8Array(app.memory.buffer, ptr, len).slice());
+          jitExec = new WebAssembly.Instance(mod, { env: { memory: app.memory } }).exports.exec || null;
+        } catch (_) { jitExec = null; }
+      }
+    }
+
     // --- Dumb rAF Trampoline (100% of pacing, PAL/NTSC cadence, ~ turbo, and Fast Boot live in Omega) ---
     const reducedMotionMq = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
     let lastTs = performance.now();
     function stepCoreOnce(stepDtMs, reducedFlag) {
-      if (typeof app.tick_dt_disc === 'function') app.tick_dt_disc(state, discArenaPtr, stepDtMs, reducedFlag);
+      if (jitEnabled) {
+        syncWasmJitPack();
+        let budget = Number(app.tick_dt_disc_jit(state, discArenaPtr, stepDtMs, reducedFlag)) >>> 0;
+        if (budget > 0 && jitExec) {
+          const cPtr = Number(app.wasm_jit_ctx_ptr(state));
+          const rPtr = Number(app.wasm_jit_ram_ptr(state));
+          const dPtr = Number(app.wasm_jit_dirty_ptr(state));
+          while (budget > 0) {
+            jitExec(cPtr, rPtr, dPtr, budget);
+            budget = Number(app.wasm_jit_resume(state, discArenaPtr)) >>> 0;
+          }
+        }
+      } else if (typeof app.tick_dt_disc === 'function') app.tick_dt_disc(state, discArenaPtr, stepDtMs, reducedFlag);
       else if (typeof app.tick_dt === 'function') app.tick_dt(state, stepDtMs, reducedFlag);
       else if (typeof app.tick === 'function') app.tick(state);
     }
