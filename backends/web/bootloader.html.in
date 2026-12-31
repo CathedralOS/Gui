@@ -48,7 +48,7 @@
   }
 
   // --- Generic Data-Driven WebGPU Level 2 Compute Executor (zero console-specific branches) ---
-  function createGenericL2Runner(device, app, state, mem, scene3d) {
+  async function createGenericL2RunnerAsync(device, app, state, scene3d, isCancelled) {
     if (typeof app.l2_spec_ptr !== 'function' || typeof app.l2_prepare_frame !== 'function' ||
         typeof app.l2_frame_ptr !== 'function' || typeof app.l2_wgsl_ptr !== 'function' ||
         typeof app.l2_wgsl_len !== 'function') return null;
@@ -56,10 +56,11 @@
     const wPtr = Number(app.l2_wgsl_ptr(state));
     const wLen = Number(app.l2_wgsl_len(state));
     if (!specPtr || !wPtr || !wLen) return null;
-    const spec = new Uint32Array(mem, specPtr, 52);
+    const bufMem = app.memory.buffer;
+    const spec = new Uint32Array(bufMem, specPtr, 52);
     if (spec[0] !== 0x4c325350) return null;
     const bufCount = Math.min(8, spec[1]), passCount = Math.min(4, spec[2]), outBufIdx = spec[3];
-    const wgslSrc = textDec.decode(new Uint8Array(mem, wPtr, wLen));
+    const wgslSrc = textDec.decode(new Uint8Array(bufMem, wPtr, wLen));
     const cMod = device.createShaderModule({ code: wgslSrc });
     const bglEntries = [], bufs = [], bgEntries = [];
     const bindTypes = ['storage', 'read-only-storage', 'uniform'];
@@ -74,13 +75,25 @@
     const cBgl = device.createBindGroupLayout({ entries: bglEntries });
     const cLayout = device.createPipelineLayout({ bindGroupLayouts: [cBgl] });
     const cBg = device.createBindGroup({ layout: cBgl, entries: bgEntries });
-    const psos = [];
+    const entryPoints = [];
     for (let p = 0; p < passCount; p++) {
-      const rawName = new Uint8Array(mem, specPtr + (20 + p * 8) * 4, 32);
+      const rawName = new Uint8Array(bufMem, specPtr + (20 + p * 8) * 4, 32);
       let z = rawName.indexOf(0);
       if (z < 0) z = 32;
-      const entryPoint = textDec.decode(rawName.subarray(0, z));
-      psos.push(device.createComputePipeline({ layout: cLayout, compute: { module: cMod, entryPoint: entryPoint } }));
+      entryPoints.push(textDec.decode(rawName.subarray(0, z)));
+    }
+    let psos;
+    try {
+      psos = await Promise.all(entryPoints.map(function (entryPoint) {
+        return device.createComputePipelineAsync({ layout: cLayout, compute: { module: cMod, entryPoint: entryPoint } });
+      }));
+    } catch (err) {
+      bufs.forEach(function (b) { try { b.destroy(); } catch (_) {} });
+      throw err;
+    }
+    if (isCancelled && isCancelled()) {
+      bufs.forEach(function (b) { try { b.destroy(); } catch (_) {} });
+      return null;
     }
     return {
       destroy: function () { bufs.forEach(function (b) { try { b.destroy(); } catch (_) {} }); },
@@ -121,8 +134,24 @@
   async function initWebGPUHost(cvs, onLost) {
     if (!navigator.gpu) return null;
     let device = null, ctx = null, sceneTex = null, bgTex = null, bgW = 1, bgH = 1;
-    let gui2 = null, scene3d = null, l2Runner = null, l2Failed = false, rtW = 0, rtH = 0;
+    let gui2 = null, scene3d = null, l2Runner = null, l2Starting = false, l2Failed = false, rtW = 0, rtH = 0;
     let disposed = false, failed = false, firstFrameChecked = false;
+    function startL2Async(app, state) {
+      if (disposed || failed || l2Runner || l2Starting || l2Failed) return;
+      if (typeof app.l2_spec_ptr !== 'function' || typeof app.l2_prepare_frame !== 'function') return;
+      l2Starting = true;
+      createGenericL2RunnerAsync(device, app, state, scene3d, function () { return disposed || failed; }).then(function (runner) {
+        l2Starting = false;
+        if (!runner || disposed || failed) return;
+        l2Runner = runner;
+        if (typeof app.set_l2_active === 'function') app.set_l2_active(state, 1);
+      }).catch(function (err) {
+        l2Starting = false;
+        l2Failed = true;
+        console.warn('L2 compute disabled:', err);
+        if (typeof app.set_l2_active === 'function') app.set_l2_active(state, 0);
+      });
+    }
     function cleanup() {
       disposed = true;
       [l2Runner, scene3d, gui2, sceneTex, bgTex].forEach(function (r) { if (r && r.destroy) try { r.destroy(); } catch (_) {} });
@@ -158,6 +187,7 @@
       return {
         backendCode: 1,
         destroy: cleanup,
+        warmL2: startL2Async,
         render: function (app, state, pixelsPtr, logicalW, logicalH, dirtyMask, physW, physH, dpr) {
           if (disposed || failed) return;
           const validate = !firstFrameChecked;
@@ -175,15 +205,10 @@
             const hasMesh = scene3d && typeof app.mesh_uniforms_ptr === 'function';
             const enc = device.createCommandEncoder();
             if (hasMesh && scene3d.isActive(app, state, mem)) {
-              let l2Prepared = false;
-              if (!l2Runner && !l2Failed && typeof app.l2_prepare_frame === 'function') {
-                if (Number(app.l2_prepare_frame(state)) !== 0) {
-                  l2Prepared = true;
-                  try { l2Runner = createGenericL2Runner(device, app, state, mem, scene3d); }
-                  catch (err) { console.warn('L2 compute disabled:', err); l2Failed = true; }
-                }
+              if (!l2Runner && !l2Starting && !l2Failed && typeof app.l2_spec_ptr === 'function') {
+                startL2Async(app, state);
               }
-              if (l2Runner) l2Runner.run(enc, app, state, mem, l2Prepared);
+              if (l2Runner) l2Runner.run(enc, app, state, mem, false);
               scene3d.renderTo(enc, sceneTex, app, state, mem, dirtyMask, pW, pH);
               hasSceneBg = true;
             } else if (pixelsPtr > 0 && logicalW > 0 && logicalH > 0 && ((dirtyMask & 1) !== 0 || bgW !== logicalW || bgH !== logicalH)) {
@@ -933,6 +958,9 @@ registerProcessor('nostalgia-audio', NostalgiaRingSink);
     }
 
     await startRendererOn(canvas, false);
+    if (gpu && gpu.warmL2) {
+      setTimeout(function () { if (gpu && gpu.warmL2) gpu.warmL2(app, state); }, 0);
+    }
     window.__gui2 = {
       backend: function () { return gpu ? (gpu.backendCode === 3 ? 'webgl2' : 'webgpu') : 'cpu'; },
       logicalSize: function () { return { w: curLogicalW, h: curLogicalH, dpr: curDpr }; },
