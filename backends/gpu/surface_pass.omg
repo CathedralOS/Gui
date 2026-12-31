@@ -4,6 +4,7 @@
 // and draws the entire 2D UI DisplayList in ONE instanced GPU draw call.
 use {omega}/language/core/float/float.omg;
 use {omega}/language/core/memory/unsafe.omg;
+use {omega}/language/core/numeric/numeric_conversion.omg as cv;
 use {gpu}/contracts/commands.omg;
 use {gpu}/gpu.omg;
 use {gpu}/recording.omg;
@@ -21,6 +22,7 @@ public data MetalSurfaceRenderer {
     blur_half: |gpu|::Texture;
     blur_quarter: |gpu|::Texture;
     inst_buf: |gpu|::Buffer;
+    inst_cap_words: u64;
     inst_gen: u32;
     inst_count: u32;
     atlas_w: u32;
@@ -50,6 +52,7 @@ public machine open(
     );
     match ok {
         true -> {
+            r.inst_cap_words = 0u64;
             r.inst_gen = 0u32;
             r.inst_count = 0u32;
             r.atlas_w = 0u32;
@@ -82,6 +85,7 @@ public machine close(
     _ = |resources|::destroy_texture(@mutable r.dummy_tex);
     _ = |resources|::destroy_texture(@mutable r.blur_half);
     _ = |resources|::destroy_texture(@mutable r.blur_quarter);
+    r.inst_cap_words = 0u64;
     r.inst_gen = 0u32;
     r.inst_count = 0u32;
     r.atlas_w = 0u32;
@@ -160,7 +164,35 @@ public machine sync_atlas(
         !r.opened || atlas.width == 0u32 || atlas.height == 0u32 || needed > atlas_pixels.length -> false,
         r.atlas_w == atlas.width && r.atlas_h == atlas.height && r.atlas_gen == atlas.generation -> true,
         r.atlas_w == atlas.width && r.atlas_h == atlas.height -> {
-            let up: bool8 = |resources|::update_texture(@mutable r.atlas_tex, @atlas_pixels[..needed]);
+            let dr: |geo|::Rect = atlas.dirty_rect;
+            let use_sub: bool8 = atlas.dirty && dr.x >= 0 && dr.y >= 0 && dr.w > 0 && dr.h > 0
+                && (dr.x as u64) +| (dr.w as u64) <= (atlas.width as u64)
+                && (dr.y as u64) +| (dr.h as u64) <= (atlas.height as u64);
+            let up: bool8 = match use_sub {
+                true -> {
+                    let dx: u32 = |cv|::narrow_i32_to_u32_saturating(dr.x);
+                    let dy: u32 = |cv|::narrow_i32_to_u32_saturating(dr.y);
+                    let dw: u32 = |cv|::narrow_i32_to_u32_saturating(dr.w);
+                    let dh: u32 = |cv|::narrow_i32_to_u32_saturating(dr.h);
+                    let stride: u64 = (atlas.width as u64) *| 4u64;
+                    let start: u64 = (dy as u64) *| stride +| (dx as u64) *| 4u64;
+                    let sub_len: u64 = ((dh as u64) -| 1u64) *| stride +| (dw as u64) *| 4u64;
+                    let end: u64 = start +| sub_len;
+                    match start <= end && end <= atlas_pixels.length {
+                        true -> |resources|::update_texture_region(
+                            @mutable r.atlas_tex,
+                            dx,
+                            dy,
+                            dw,
+                            dh,
+                            @atlas_pixels[start..end],
+                            stride
+                        ),
+                        false -> |resources|::update_texture(@mutable r.atlas_tex, @atlas_pixels[..needed])
+                    }
+                },
+                false -> |resources|::update_texture(@mutable r.atlas_tex, @atlas_pixels[..needed])
+            };
             match up {
                 true -> {
                     r.atlas_gen = atlas.generation;
@@ -268,7 +300,7 @@ machine run_blur_step(
     ];
     let drawn: bool8 = began && |recording|::batch(@mutable pass, @batch[..]);
     let res: bool8 = match {
-        drawn -> |submission|::complete(@mutable pass, dst),
+        drawn -> |submission|::submit(@mutable pass, dst),
         began -> {
             _ = |submission|::cancel(@mutable pass, dst);
             false
@@ -352,17 +384,31 @@ public machine record_ui(
                 },
                 false -> {
                     let reuse: bool8 = r.inst_count > 0u32 && r.inst_gen == list.generation && r.inst_count == list.count;
-                    let buf_ok: bool8 = match reuse {
-                        true -> true,
-                        false -> {
-                            |resources|::destroy_buffer(@mutable r.inst_buf);
-                            let created: bool8 = |resources|::create_buffer(device, @mutable r.inst_buf, @words[..n_words]);
-                            match created {
+                    let can_update: bool8 = r.inst_cap_words >= n_words && r.inst_cap_words > 0u64;
+                    let buf_ok: bool8 = match {
+                        reuse -> true,
+                        can_update -> {
+                            let updated: bool8 = |resources|::update_buffer(@r.inst_buf, 0u64, @words[..n_words]);
+                            match updated {
                                 true -> {
                                     r.inst_gen = list.generation;
                                     r.inst_count = list.count;
                                 },
+                                false -> {}
+                            };
+                            updated
+                        },
+                        _ -> {
+                            |resources|::destroy_buffer(@mutable r.inst_buf);
+                            let created: bool8 = |resources|::create_buffer(device, @mutable r.inst_buf, @words[..n_words]);
+                            match created {
+                                true -> {
+                                    r.inst_cap_words = n_words;
+                                    r.inst_gen = list.generation;
+                                    r.inst_count = list.count;
+                                },
                                 false -> {
+                                    r.inst_cap_words = 0u64;
                                     r.inst_gen = 0u32;
                                     r.inst_count = 0u32;
                                 }
@@ -390,4 +436,139 @@ public machine record_ui(
         }
     };
     ok
+}
+
+// ============================================================================
+// Retained Offscreen Layers, Scissored Partial Redraws, & Custom Shader Hooks
+// ============================================================================
+
+public data CachedLayer {
+    tex: |gpu|::Texture;
+    width: u32;
+    height: u32;
+    generation: u32;
+    valid: bool8;
+}
+
+public machine ensure_layer(
+    layer: @mutable CachedLayer,
+    device: @|gpu|::Device,
+    width: u32,
+    height: u32
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    let ok: bool8 = match width > 0u32 && height > 0u32 {
+        false -> false,
+        true ->
+            match layer.valid && layer.width == width && layer.height == height {
+                true -> true,
+                false -> {
+                    _ = |resources|::destroy_texture(@mutable layer.tex);
+                    let created: bool8 = |resources|::create_texture(device, @mutable layer.tex, width, height, true);
+                    match created {
+                        true -> {
+                            layer.width = width;
+                            layer.height = height;
+                            layer.generation = 0u32;
+                            layer.valid = true;
+                        },
+                        false -> {
+                            layer.width = 0u32;
+                            layer.height = 0u32;
+                            layer.generation = 0u32;
+                            layer.valid = false;
+                        }
+                    };
+                    created
+                }
+            }
+    };
+    ok
+}
+
+public machine destroy_layer(
+    layer: @mutable CachedLayer
+)
+    reaches |unsafe|::ForeignCodeExecution
+{
+    _ = |resources|::destroy_texture(@mutable layer.tex);
+    layer.width = 0u32;
+    layer.height = 0u32;
+    layer.generation = 0u32;
+    layer.valid = false;
+}
+
+// Begins an offscreen render pass targeting `layer`. Pass `clear: false` when
+// updating only a scissored sub-region (e.g. a single dragged knob).
+public machine begin_layer_pass(
+    device: @|gpu|::Device,
+    pass: @mutable |recording|::Pass,
+    layer: @mutable CachedLayer,
+    clear: bool8
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    layer.valid && |submission|::begin(device, pass, @mutable layer.tex, clear)
+}
+
+// Non-blocking GPU-to-GPU submission for a cached offscreen layer.
+public machine submit_layer_pass(
+    pass: @mutable |recording|::Pass,
+    layer: @mutable CachedLayer
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    let ok: bool8 = |submission|::submit(pass, @mutable layer.tex);
+    match ok {
+        true -> {
+            layer.generation = layer.generation +% 1u32;
+        },
+        false -> {}
+    };
+    ok
+}
+
+public machine record_scissor(
+    pass: @mutable |recording|::Pass,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    |recording|::record(pass, |commands|::Command::Scissor { x: x, y: y, width: width, height: height })
+}
+
+public machine record_blit_layer(
+    r: @MetalSurfaceRenderer,
+    pass: @mutable |recording|::Pass,
+    layer: @CachedLayer
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    layer.valid && record_blit(r, pass, @layer.tex)
+}
+
+// Escape hatch for custom plugin/app shaders (e.g. procedural PBR knobs, audio
+// waveforms/histograms) inside the same render pass as `record_ui`.
+public machine record_custom_draw(
+    pass: @mutable |recording|::Pass,
+    pipeline: @|gpu|::Pipeline,
+    vertex_words: @[u32],
+    fragment_words: @[u32],
+    first: u32,
+    count: u32,
+    instances: u32
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    let batch: [|commands|::Command; 4] = [
+        |commands|::Command::Pipeline { pipeline: pipeline },
+        |commands|::Command::VertexWords { slot: 0u32, words: vertex_words },
+        |commands|::Command::FragmentWords { slot: 0u32, words: fragment_words },
+        |commands|::Command::Draw { first: first, count: count, instances: instances }
+    ];
+    |recording|::batch(pass, @batch[..])
 }
